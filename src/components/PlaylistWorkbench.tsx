@@ -1,0 +1,593 @@
+import { useMemo, useState } from 'react';
+import {
+  Archive,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  Search,
+  Video,
+} from 'lucide-react';
+import type {
+  MediaType,
+  PlaylistEntry,
+  PlaylistMetadata,
+  SubtitleDeliveryMode,
+  SubtitleFormat,
+  SubtitleSelection,
+} from '../types/media';
+import {
+  COMMON_SUBTITLE_TRACKS,
+  buildCliCommand,
+  formatDuration,
+  formatTotalDuration,
+  formatViews,
+} from '../utils/formatters';
+import { ThumbnailImage } from './ThumbnailImage';
+import { SubtitleSelector } from './SubtitleSelector';
+
+interface PlaylistWorkbenchProps {
+  playlist: PlaylistMetadata;
+  rateLimitKbps: number | null;
+  onStartSingleDownload: (params: {
+    videoId: string;
+    title: string;
+    thumbnail: string;
+    resolution: string;
+    mediaType: MediaType;
+    container: string;
+    subtitles?: SubtitleSelection | null;
+  }) => Promise<void>;
+  onStartBatchQueue: (
+    entries: PlaylistEntry[],
+    opts: {
+      resolution: string;
+      mediaType: MediaType;
+      container: string;
+      subtitles?: SubtitleSelection | null;
+    }
+  ) => Promise<void>;
+  onStartPlaylistZip: (params: {
+    playlistTitle: string;
+    items: Array<{ videoId: string; title: string }>;
+    resolution: string;
+    mediaType: 'video' | 'audio';
+    container: string;
+    subtitles?: SubtitleSelection | null;
+  }) => Promise<void>;
+  onInspectVideo: (videoId: string) => void;
+}
+
+const QUALITY_OPTIONS = [
+  { value: 'best', label: 'Best Available (Up to 4K)' },
+  { value: '2160', label: '2160p 4K Ultra HD' },
+  { value: '1440', label: '1440p QHD' },
+  { value: '1080', label: '1080p Full HD' },
+  { value: '720', label: '720p HD' },
+  { value: '480', label: '480p SD' },
+];
+
+export function PlaylistWorkbench({
+  playlist,
+  rateLimitKbps,
+  onStartSingleDownload,
+  onStartBatchQueue,
+  onStartPlaylistZip,
+  onInspectVideo,
+}: PlaylistWorkbenchProps) {
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(
+    () => new Set(playlist.entries.slice(0, Math.min(10, playlist.entries.length)).map((e) => e.id))
+  );
+  const [searchQuery, setSearchQuery] = useState('');
+  const [mediaType, setMediaType] = useState<'video' | 'audio'>('video');
+  const [resolution, setResolution] = useState('2160');
+  const [container, setContainer] = useState('mp4');
+  const [rangeStart, setRangeStart] = useState('1');
+  const [rangeEnd, setRangeEnd] = useState(String(Math.min(10, playlist.entries.length)));
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [copiedCli, setCopiedCli] = useState(false);
+
+  const [subsEnabled, setSubsEnabled] = useState(false);
+  const [subLangs, setSubLangs] = useState<string[]>(['en']);
+  const [subFormat, setSubFormat] = useState<SubtitleFormat>('srt');
+  const [subMode, setSubMode] = useState<SubtitleDeliveryMode>('with-media');
+
+  const activeSubtitles: SubtitleSelection | null = useMemo(() => {
+    if (!subsEnabled || subLangs.length === 0) return null;
+    const effectiveMode: SubtitleDeliveryMode =
+      mediaType === 'audio' && subMode === 'embed' ? 'with-media' : subMode;
+    return {
+      langs: subLangs,
+      format: subFormat,
+      mode: effectiveMode,
+    };
+  }, [subsEnabled, subLangs, subFormat, subMode, mediaType]);
+
+  const filteredEntries = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return playlist.entries;
+    return playlist.entries.filter(
+      (entry) =>
+        entry.title.toLowerCase().includes(q) ||
+        entry.channel.toLowerCase().includes(q) ||
+        String(entry.index).includes(q)
+    );
+  }, [playlist.entries, searchQuery]);
+
+  const selectedEntries = useMemo(() => {
+    return playlist.entries.filter((entry) => selectedIds.has(entry.id));
+  }, [playlist.entries, selectedIds]);
+
+  const selectedDuration = useMemo(() => {
+    return selectedEntries.reduce((sum, e) => sum + (e.duration || 0), 0);
+  }, [selectedEntries]);
+
+  const allFilteredSelected =
+    filteredEntries.length > 0 && filteredEntries.every((entry) => selectedIds.has(entry.id));
+
+  const toggleEntry = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleAllFiltered = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        filteredEntries.forEach((e) => next.delete(e.id));
+      } else {
+        filteredEntries.forEach((e) => next.add(e.id));
+      }
+      return next;
+    });
+  };
+
+  const applyRangeSelection = () => {
+    const start = Math.max(1, Number.parseInt(rangeStart, 10) || 1);
+    const end = Math.min(playlist.entries.length, Number.parseInt(rangeEnd, 10) || playlist.entries.length);
+    const lo = Math.min(start, end);
+    const hi = Math.max(start, end);
+    const next = new Set<string>();
+    for (const entry of playlist.entries) {
+      if (entry.index >= lo && entry.index <= hi) {
+        next.add(entry.id);
+      }
+    }
+    setSelectedIds(next);
+  };
+
+  const handleModeChange = (nextMode: 'video' | 'audio') => {
+    setMediaType(nextMode);
+    setContainer(nextMode === 'audio' ? 'mp3' : 'mp4');
+  };
+
+  const handleQueueSelected = async () => {
+    if (selectedEntries.length === 0) return;
+    setBusyAction('queue');
+    try {
+      await onStartBatchQueue(selectedEntries, {
+        resolution,
+        mediaType,
+        container,
+        subtitles: activeSubtitles,
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleZipSelected = async () => {
+    if (selectedEntries.length === 0) return;
+    setBusyAction('zip');
+    try {
+      await onStartPlaylistZip({
+        playlistTitle: playlist.title,
+        items: selectedEntries.slice(0, 25).map((e) => ({ videoId: e.id, title: e.title })),
+        resolution,
+        mediaType,
+        container,
+        subtitles: activeSubtitles,
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCopyBatchCli = async () => {
+    const cmd = buildCliCommand({
+      url: playlist.url,
+      mediaType,
+      resolution,
+      container,
+      isPlaylist: true,
+      selectedIndices:
+        selectedEntries.length > 0 && selectedEntries.length < playlist.entries.length
+          ? selectedEntries.map((e) => e.index)
+          : undefined,
+      rateLimitKbps,
+      subtitles: activeSubtitles,
+    });
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedCli(true);
+      setTimeout(() => setCopiedCli(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <section className="border-t border-neutral-200 dark:border-neutral-800 pt-8 space-y-6">
+      {/* Playlist Header Summary */}
+      <div className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
+        <div className="space-y-2 max-w-3xl">
+          <div className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+            YouTube Playlist
+            <span aria-hidden="true" className="mx-2 text-neutral-300 dark:text-neutral-700">·</span>
+            <span className="font-mono tabular-nums">{playlist.videoCount} videos</span>
+            {playlist.totalDuration > 0 && (
+              <>
+                <span aria-hidden="true" className="mx-2 text-neutral-300 dark:text-neutral-700">·</span>
+                <span className="font-mono tabular-nums">{formatTotalDuration(playlist.totalDuration)} total</span>
+              </>
+            )}
+          </div>
+
+          <h2 className="font-display text-2xl font-bold tracking-tight text-neutral-900 dark:text-neutral-50 [text-wrap:balance]">
+            {playlist.title}
+          </h2>
+
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-neutral-600 dark:text-neutral-400">
+            <span className="font-medium text-neutral-900 dark:text-neutral-200">{playlist.channel}</span>
+            <span aria-hidden="true" className="text-neutral-300 dark:text-neutral-700">·</span>
+            <a
+              href={playlist.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-xs font-medium text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100 transition-colors"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              Open on YouTube
+            </a>
+            {playlist.linkedVideoId && (
+              <>
+                <span aria-hidden="true" className="text-neutral-300 dark:text-neutral-700">·</span>
+                <button
+                  type="button"
+                  onClick={() => onInspectVideo(playlist.linkedVideoId!)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-700 dark:text-red-400 whitespace-nowrap"
+                >
+                  <Video className="h-3.5 w-3.5" />
+                  Inspect linked video only
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Batch Format Settings */}
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex items-center gap-1 rounded-lg bg-neutral-100 dark:bg-neutral-900 p-1 border border-neutral-200/80 dark:border-neutral-800">
+            <button
+              type="button"
+              onClick={() => handleModeChange('video')}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                mediaType === 'video'
+                  ? 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white shadow-xs'
+                  : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+              }`}
+            >
+              Video + Audio
+            </button>
+            <button
+              type="button"
+              onClick={() => handleModeChange('audio')}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                mediaType === 'audio'
+                  ? 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white shadow-xs'
+                  : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+              }`}
+            >
+              Audio Only
+            </button>
+          </div>
+
+          {mediaType === 'video' && (
+            <label className="sr-only" htmlFor="playlist-quality">
+              Target resolution
+            </label>
+          )}
+          {mediaType === 'video' && (
+            <select
+              id="playlist-quality"
+              value={resolution}
+              onChange={(e) => setResolution(e.target.value)}
+              className="h-9 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-3 text-xs font-medium text-neutral-900 dark:text-neutral-100 focus:border-red-600 focus:outline-none"
+            >
+              {QUALITY_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <select
+            aria-label="Output format"
+            value={container}
+            onChange={(e) => setContainer(e.target.value)}
+            className="h-9 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-3 font-mono text-xs font-medium uppercase text-neutral-900 dark:text-neutral-100 focus:border-red-600 focus:outline-none"
+          >
+            {(mediaType === 'audio' ? ['mp3', 'm4a', 'opus'] : ['mp4', 'mkv', 'webm']).map((ext) => (
+              <option key={ext} value={ext}>
+                {ext.toUpperCase()}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Multi-Language Subtitle Options for Playlist */}
+      <SubtitleSelector
+        tracks={COMMON_SUBTITLE_TRACKS}
+        estimated
+        allowEmbed={mediaType !== 'audio'}
+        enabled={subsEnabled}
+        selectedLangs={subLangs}
+        format={subFormat}
+        mode={subMode}
+        onToggleEnabled={setSubsEnabled}
+        onChangeLangs={setSubLangs}
+        onChangeFormat={setSubFormat}
+        onChangeMode={setSubMode}
+      />
+
+      {/* Filter & Selection Toolbar */}
+      <div className="flex flex-col gap-3 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-3.5 md:flex-row md:items-center md:justify-between">
+        <div className="relative flex-1 max-w-sm">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-400" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Filter playlist videos..."
+            className="h-9 w-full rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 pl-9 pr-3 text-sm text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:border-red-600 focus:bg-white dark:focus:bg-neutral-950 focus:outline-none"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <div className="flex items-center gap-1.5">
+            <span className="text-neutral-500 dark:text-neutral-400">Range</span>
+            <input
+              type="number"
+              min={1}
+              max={playlist.entries.length}
+              value={rangeStart}
+              onChange={(e) => setRangeStart(e.target.value)}
+              aria-label="Range start index"
+              className="h-8 w-14 rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 px-2 text-center font-mono tabular-nums text-neutral-900 dark:text-neutral-100 focus:border-red-600 focus:outline-none"
+            />
+            <span className="text-neutral-400">–</span>
+            <input
+              type="number"
+              min={1}
+              max={playlist.entries.length}
+              value={rangeEnd}
+              onChange={(e) => setRangeEnd(e.target.value)}
+              aria-label="Range end index"
+              className="h-8 w-14 rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 px-2 text-center font-mono tabular-nums text-neutral-900 dark:text-neutral-100 focus:border-red-600 focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={applyRangeSelection}
+              className="h-8 rounded-md border border-neutral-200 dark:border-neutral-700 px-2.5 font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors whitespace-nowrap"
+            >
+              Apply
+            </button>
+          </div>
+
+          <span aria-hidden="true" className="hidden sm:inline text-neutral-300 dark:text-neutral-700">|</span>
+
+          <button
+            type="button"
+            onClick={toggleAllFiltered}
+            className="font-medium text-neutral-700 hover:text-neutral-900 dark:text-neutral-300 dark:hover:text-white transition-colors whitespace-nowrap"
+          >
+            {allFilteredSelected ? 'Deselect visible' : 'Select all visible'}
+          </button>
+
+          {selectedIds.size > 0 && (
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="font-medium text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white transition-colors whitespace-nowrap"
+            >
+              Clear ({selectedIds.size})
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* High-Density Playlist Data Grid */}
+      <div className="overflow-hidden rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950">
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-sm">
+            <thead>
+              <tr className="border-b border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-900/60 text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                <th className="w-11 py-3 pl-4 pr-2">
+                  <input
+                    type="checkbox"
+                    checked={allFilteredSelected}
+                    onChange={toggleAllFiltered}
+                    aria-label="Select all visible videos"
+                    className="h-4 w-4 rounded border-neutral-300 dark:border-neutral-700 accent-red-600 cursor-pointer"
+                  />
+                </th>
+                <th className="w-12 px-2 py-3 font-mono font-medium">#</th>
+                <th className="px-3 py-3 font-medium">Video</th>
+                <th className="hidden sm:table-cell px-3 py-3 font-medium">Channel</th>
+                <th className="px-3 py-3 text-right font-medium">Duration</th>
+                <th className="py-3 pl-3 pr-4 text-right font-medium">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-neutral-100 dark:divide-neutral-800/80">
+              {filteredEntries.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-12 text-center text-sm text-neutral-500 dark:text-neutral-400">
+                    No videos match "{searchQuery}".
+                  </td>
+                </tr>
+              ) : (
+                filteredEntries.map((entry) => {
+                  const isChecked = selectedIds.has(entry.id);
+                  const views = formatViews(entry.viewCount);
+                  return (
+                    <tr
+                      key={entry.id}
+                      onClick={() => toggleEntry(entry.id)}
+                      className={`cursor-pointer transition-colors ${
+                        isChecked
+                          ? 'bg-red-50/40 dark:bg-red-950/15'
+                          : 'hover:bg-neutral-50 dark:hover:bg-neutral-900/40'
+                      }`}
+                    >
+                      <td className="py-2.5 pl-4 pr-2" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => toggleEntry(entry.id)}
+                          aria-label={`Select ${entry.title}`}
+                          className="h-4 w-4 rounded border-neutral-300 dark:border-neutral-700 accent-red-600 cursor-pointer"
+                        />
+                      </td>
+                      <td className="px-2 py-2.5 font-mono text-xs text-neutral-400 dark:text-neutral-500 tabular-nums">
+                        {String(entry.index).padStart(2, '0')}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="flex items-center gap-3 min-w-[240px]">
+                          <div className="w-24 shrink-0 overflow-hidden rounded-md border border-neutral-200/70 dark:border-neutral-800">
+                            <ThumbnailImage
+                              src={entry.thumbnail}
+                              fallbackSrc={entry.fallbackThumbnail}
+                              alt={entry.title}
+                              compact
+                            />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="line-clamp-1 font-medium text-neutral-900 dark:text-neutral-100">
+                              {entry.title}
+                            </p>
+                            <div className="mt-0.5 flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
+                              <span className="sm:hidden truncate">{entry.channel}</span>
+                              {views && <span className="font-mono text-[11px] tabular-nums">{views}</span>}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="hidden sm:table-cell px-3 py-2.5 text-xs text-neutral-600 dark:text-neutral-400 whitespace-nowrap max-w-[180px] truncate">
+                        {entry.channel}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono text-xs text-neutral-700 dark:text-neutral-300 tabular-nums whitespace-nowrap">
+                        {formatDuration(entry.duration)}
+                      </td>
+                      <td
+                        className="py-2.5 pl-3 pr-4 text-right whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onInspectVideo(entry.id)}
+                            className="rounded-md px-2.5 py-1.5 text-xs font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-100 transition-colors"
+                          >
+                            Formats
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onStartSingleDownload({
+                                videoId: entry.id,
+                                title: entry.title,
+                                thumbnail: entry.fallbackThumbnail || entry.thumbnail,
+                                resolution,
+                                mediaType,
+                                container,
+                                subtitles: activeSubtitles,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-1.5 text-xs font-semibold text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            Download
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Batch Action Bar */}
+      <div className="flex flex-col gap-3 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="text-sm text-neutral-600 dark:text-neutral-400">
+          <span className="font-mono font-semibold text-neutral-900 dark:text-neutral-100 tabular-nums">
+            {selectedEntries.length}
+          </span>{' '}
+          of{' '}
+          <span className="font-mono tabular-nums">{playlist.entries.length}</span> videos selected
+          {selectedDuration > 0 && (
+            <>
+              <span aria-hidden="true" className="mx-2 text-neutral-300 dark:text-neutral-700">·</span>
+              <span className="font-mono text-xs tabular-nums">{formatTotalDuration(selectedDuration)}</span>
+            </>
+          )}
+          <span aria-hidden="true" className="mx-2 text-neutral-300 dark:text-neutral-700">·</span>
+          <span className="font-mono text-xs uppercase">
+            {mediaType === 'audio' ? container : `${resolution === 'best' ? '4K/Best' : `${resolution}p`} ${container}`}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={handleCopyBatchCli}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3.5 py-2 text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors whitespace-nowrap shrink-0"
+          >
+            {copiedCli ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+            {copiedCli ? 'Copied CLI' : 'Copy yt-dlp CLI'}
+          </button>
+
+          <button
+            type="button"
+            disabled={selectedEntries.length === 0 || busyAction !== null}
+            onClick={handleZipSelected}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3.5 py-2 text-xs font-semibold text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Archive className="h-3.5 w-3.5" />
+            {busyAction === 'zip'
+              ? 'Starting ZIP...'
+              : `Download as ZIP (${Math.min(selectedEntries.length, 25)})`}
+          </button>
+
+          <button
+            type="button"
+            disabled={selectedEntries.length === 0 || busyAction !== null}
+            onClick={handleQueueSelected}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600"
+          >
+            <Download className="h-3.5 w-3.5" />
+            {busyAction === 'queue' ? 'Queueing...' : `Queue Selected (${selectedEntries.length})`}
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}

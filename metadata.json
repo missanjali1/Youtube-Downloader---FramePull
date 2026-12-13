@@ -1,0 +1,6 @@
+{
+  "name": "FramePull",
+  "description": "Simple YouTube video and playlist downloader with high-resolution 4K support and FFmpeg muxing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
