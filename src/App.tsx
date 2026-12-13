@@ -61,9 +61,22 @@ type ActiveSection = 'downloader' | 'queue' | 'history' | 'formats';
 const HISTORY_STORAGE_KEY = 'framepull_history_v1';
 const THEME_STORAGE_KEY = 'framepull_theme_v1';
 const RATE_LIMIT_STORAGE_KEY = 'framepull_rate_limit_v1';
+const AUTOSAVE_STORAGE_KEY = 'framepull_autosave_v1';
+const BLOB_DOWNLOAD_MAX_BYTES = 250 * 1024 * 1024; // 250 MB safe in-memory Blob verification cap
 
 const SAMPLE_VIDEO_URL = 'https://www.youtube.com/watch?v=aqz-KE-bpKQ';
 const SAMPLE_PLAYLIST_URL = 'https://www.youtube.com/playlist?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf';
+
+function loadInitialAutoSave(): boolean {
+  try {
+    const raw = localStorage.getItem(AUTOSAVE_STORAGE_KEY);
+    if (raw === 'false') return false;
+    if (raw === 'true') return true;
+  } catch {
+    // ignore
+  }
+  return true;
+}
 
 function loadInitialRateLimit(): number | null {
   try {
@@ -108,7 +121,9 @@ export default function App() {
 
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [speedHistory, setSpeedHistory] = useState<BandwidthSample[]>([]);
-  const [autoSave, setAutoSave] = useState(true);
+  const [autoSave, setAutoSave] = useState<boolean>(loadInitialAutoSave);
+  const [savingJobIds, setSavingJobIds] = useState<Set<string>>(() => new Set());
+  const [savedJobIds, setSavedJobIds] = useState<Set<string>>(() => new Set());
   const [rateLimitKbps, setRateLimitKbps] = useState<number | null>(loadInitialRateLimit);
   const [preferredOffPeakHour, setPreferredOffPeakHour] = useState<number>(loadPreferredOffPeakHour);
   const [presets, setPresets] = useState<ExportPreset[]>(loadInitialPresets);
@@ -123,6 +138,7 @@ export default function App() {
 
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const autoSavedIdsRef = useRef<Set<string>>(new Set());
+  const savingIdsRef = useRef<Set<string>>(new Set());
   const loggedHistoryIdsRef = useRef<Set<string>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
 
@@ -149,6 +165,15 @@ export default function App() {
   useEffect(() => {
     savePreferredOffPeakHour(preferredOffPeakHour);
   }, [preferredOffPeakHour]);
+
+  // Persist auto-save preference
+  useEffect(() => {
+    try {
+      localStorage.setItem(AUTOSAVE_STORAGE_KEY, autoSave ? 'true' : 'false');
+    } catch {
+      // ignore
+    }
+  }, [autoSave]);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -236,14 +261,91 @@ export default function App() {
     fetchJobs();
   }, [fetchCapabilities, fetchJobs]);
 
-  const triggerFileSave = useCallback((job: DownloadJob) => {
-    const link = document.createElement('a');
-    link.href = `/api/jobs/${encodeURIComponent(job.id)}/file`;
-    link.download = job.fileName || 'download';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-  }, []);
+  const triggerFileSave = useCallback(
+    async (job: DownloadJob, opts?: { isAuto?: boolean }) => {
+      if (savingIdsRef.current.has(job.id)) return;
+      savingIdsRef.current.add(job.id);
+      setSavingJobIds((prev) => {
+        const next = new Set(prev);
+        next.add(job.id);
+        return next;
+      });
+
+      const fileUrl = `/api/jobs/${encodeURIComponent(job.id)}/file`;
+      const fileName = job.fileName || 'download';
+
+      const clickDownloadLink = (href: string) => {
+        const link = document.createElement('a');
+        link.href = href;
+        link.download = fileName;
+        link.rel = 'noopener';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      };
+
+      try {
+        const useBlobVerification = !job.fileSize || job.fileSize <= BLOB_DOWNLOAD_MAX_BYTES;
+        if (useBlobVerification) {
+          const res = await fetch(fileUrl, {
+            credentials: 'same-origin',
+            cache: 'no-store',
+          });
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (!res.ok || contentType.includes('text/html') || contentType.includes('application/json')) {
+            throw new Error('Unexpected response while fetching media file.');
+          }
+          const blob = await res.blob();
+          const expectedSize = typeof job.fileSize === 'number' && job.fileSize > 0 ? job.fileSize : null;
+          if (blob.size === 0 || (expectedSize !== null && blob.size < Math.floor(expectedSize * 0.95))) {
+            throw new Error('Downloaded file was incomplete.');
+          }
+          const objectUrl = URL.createObjectURL(blob);
+          clickDownloadLink(objectUrl);
+          window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+        } else {
+          // For very large (>250 MB) 4K / ZIP files, verify headers via HEAD before streaming directly
+          const headRes = await fetch(fileUrl, {
+            method: 'HEAD',
+            credentials: 'same-origin',
+            cache: 'no-store',
+          });
+          const contentType = (headRes.headers.get('content-type') || '').toLowerCase();
+          const contentLen = Number(headRes.headers.get('content-length') || '0');
+          if (
+            !headRes.ok ||
+            contentType.includes('text/html') ||
+            contentType.includes('application/json') ||
+            contentLen <= 0
+          ) {
+            throw new Error('File stream verification failed.');
+          }
+          clickDownloadLink(fileUrl);
+        }
+
+        setSavedJobIds((prev) => {
+          const next = new Set(prev);
+          next.add(job.id);
+          return next;
+        });
+      } catch {
+        if (opts?.isAuto) {
+          showToast(`"${job.title}" is ready — click Save File to download it to your device.`);
+        } else {
+          showToast('Could not download the file right now. Please click Save File again.', 'error');
+        }
+      } finally {
+        savingIdsRef.current.delete(job.id);
+        setSavingJobIds((prev) => {
+          if (!prev.has(job.id)) return prev;
+          const next = new Set(prev);
+          next.delete(job.id);
+          return next;
+        });
+      }
+    },
+    [showToast]
+  );
 
   // Poll jobs while any job is active or scheduled
   const hasActiveJobs = jobs.some(
@@ -362,7 +464,7 @@ export default function App() {
 
         if (autoSave && !autoSavedIdsRef.current.has(job.id)) {
           autoSavedIdsRef.current.add(job.id);
-          triggerFileSave(job);
+          void triggerFileSave(job, { isAuto: true });
           fetchCapabilities();
         }
       }
@@ -577,49 +679,55 @@ export default function App() {
       scheduledFor?: number | null;
     }
   ) => {
-    const batch = entries.slice(0, 25);
-    let started = 0;
-    for (const entry of batch) {
-      try {
-        const res = await fetch('/api/jobs', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+    const batch = entries.slice(0, 200);
+    if (batch.length === 0) return;
+
+    try {
+      const res = await fetch('/api/jobs/playlist-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: batch.map((entry) => ({
             videoId: entry.id,
             title: entry.title,
-            thumbnail: entry.fallbackThumbnail || entry.thumbnail,
-            resolution: opts.resolution,
-            mediaType: opts.mediaType,
-            container: opts.container,
-            audioBitrateKbps: opts.audioBitrateKbps ?? null,
-            subtitles: opts.subtitles ?? null,
-            thumbnailOption: opts.thumbnailOption ?? null,
-            scheduledFor: opts.scheduledFor ?? null,
-            rateLimitKbps,
-          }),
-        });
-        if (res.ok) {
-          const job = (await res.json()) as DownloadJob;
-          setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
-          started++;
-        }
-      } catch {
-        // continue
+          })),
+          resolution: opts.resolution,
+          mediaType: opts.mediaType,
+          container: opts.container,
+          audioBitrateKbps: opts.audioBitrateKbps ?? null,
+          subtitles: opts.subtitles ?? null,
+          thumbnailOption: opts.thumbnailOption ?? null,
+          scheduledFor: opts.scheduledFor ?? null,
+          rateLimitKbps,
+        }),
+      });
+      const data = (await res.json()) as {
+        jobs?: DownloadJob[];
+        queuedCount?: number;
+        trimmedByCapacity?: number;
+        error?: string;
+      };
+      if (!res.ok || !Array.isArray(data.jobs)) {
+        showToast(data.error || 'Could not queue playlist downloads.', 'error');
+        return;
       }
-    }
 
-    if (started > 0) {
+      const created = data.jobs;
+      const newIds = new Set(created.map((j) => j.id));
+      setJobs((prev) => [...created.slice().reverse(), ...prev.filter((j) => !newIds.has(j.id))]);
       setSection('queue');
+
+      const started = data.queuedCount ?? created.length;
+      const trimmed = data.trimmedByCapacity ?? 0;
+      const trimSuffix = trimmed > 0 ? ` (${trimmed} skipped due to queue capacity)` : '';
       if (typeof opts.scheduledFor === 'number') {
         const when = formatScheduledDateTime(opts.scheduledFor);
-        showToast(`Scheduled ${started} video${started === 1 ? '' : 's'} for ${when}.`);
-      } else if (entries.length > 25) {
-        showToast(`Queued the first ${started} videos (max 25 per batch).`);
+        showToast(`Scheduled ${started} video${started === 1 ? '' : 's'} for ${when}${trimSuffix}.`);
       } else {
-        showToast(`Queued ${started} video${started === 1 ? '' : 's'} for download.`);
+        showToast(`Queued ${started} video${started === 1 ? '' : 's'} for download${trimSuffix}.`);
       }
-    } else {
-      showToast('Download queue is currently full. Wait for active jobs to finish.', 'error');
+    } catch {
+      showToast('Network error queueing playlist downloads.', 'error');
     }
   };
 
@@ -1103,11 +1211,22 @@ export default function App() {
                   {latestJob.status === 'ready' && (
                     <button
                       type="button"
-                      onClick={() => triggerFileSave(latestJob)}
-                      className="btn-3d-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap"
+                      disabled={savingJobIds.has(latestJob.id)}
+                      onClick={() => void triggerFileSave(latestJob)}
+                      className={`${
+                        savedJobIds.has(latestJob.id) ? 'btn-3d-neutral text-neutral-800 dark:text-neutral-200' : 'btn-3d-primary text-white'
+                      } inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-60 whitespace-nowrap`}
                     >
-                      <Download className="h-3.5 w-3.5" />
-                      Save File
+                      {savingJobIds.has(latestJob.id) ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      {savingJobIds.has(latestJob.id)
+                        ? 'Saving...'
+                        : savedJobIds.has(latestJob.id)
+                          ? 'Save Again'
+                          : 'Save File'}
                     </button>
                   )}
                   <button
@@ -1243,7 +1362,9 @@ export default function App() {
             onRunJobNow={handleRunJobNow}
             onRescheduleJob={handleRescheduleJob}
             onRunAllScheduledNow={handleRunAllScheduledNow}
-            onSaveFile={triggerFileSave}
+            savingJobIds={savingJobIds}
+            savedJobIds={savedJobIds}
+            onSaveFile={(job) => void triggerFileSave(job)}
             onOpenCookiesModal={() => setCookiesModalOpen(true)}
             onOpenBulkImport={() => setBulkModalOpen(true)}
             onGoToDownloader={() => setSection('downloader')}

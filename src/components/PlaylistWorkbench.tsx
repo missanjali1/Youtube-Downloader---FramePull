@@ -277,13 +277,32 @@ export function PlaylistWorkbench({
     }
   };
 
+  const handleDownloadAll = async () => {
+    if (playlist.entries.length === 0 || scheduleError) return;
+    setSelectedIds(new Set(playlist.entries.map((e) => e.id)));
+    setBusyAction('all');
+    try {
+      await onStartBatchQueue(playlist.entries, {
+        resolution,
+        mediaType,
+        container,
+        audioBitrateKbps: mediaType === 'audio' ? audioBitrateKbps : null,
+        subtitles: activeSubtitles,
+        thumbnailOption: activeThumbnailOption,
+        scheduledFor: activeScheduledFor,
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleZipSelected = async () => {
     if (selectedEntries.length === 0 || scheduleError) return;
     setBusyAction('zip');
     try {
       await onStartPlaylistZip({
         playlistTitle: playlist.title,
-        items: selectedEntries.slice(0, 25).map((e) => ({ videoId: e.id, title: e.title })),
+        items: selectedEntries.slice(0, 200).map((e) => ({ videoId: e.id, title: e.title })),
         resolution,
         mediaType,
         container,
@@ -579,7 +598,13 @@ export function PlaylistWorkbench({
             onClick={toggleAllFiltered}
             className="font-medium text-neutral-700 hover:text-neutral-900 dark:text-neutral-300 dark:hover:text-white transition-colors whitespace-nowrap"
           >
-            {allFilteredSelected ? 'Deselect visible' : 'Select all visible'}
+            {allFilteredSelected
+              ? searchQuery.trim()
+                ? 'Deselect visible'
+                : 'Deselect all'
+              : searchQuery.trim()
+                ? `Select all visible (${filteredEntries.length})`
+                : `Select all (${playlist.entries.length})`}
           </button>
 
           {selectedIds.size > 0 && (
@@ -807,24 +832,42 @@ export function PlaylistWorkbench({
                 ? 'Scheduling ZIP...'
                 : 'Starting ZIP...'
               : activeScheduledFor
-                ? `Schedule ZIP (${Math.min(selectedEntries.length, 25)})`
-                : `Download as ZIP (${Math.min(selectedEntries.length, 25)})`}
+                ? `Schedule ZIP (${Math.min(selectedEntries.length, 200)})`
+                : `Download as ZIP (${Math.min(selectedEntries.length, 200)})`}
           </button>
+
+          {selectedEntries.length > 0 && selectedEntries.length < playlist.entries.length && (
+            <button
+              type="button"
+              disabled={busyAction !== null || Boolean(scheduleError)}
+              onClick={handleQueueSelected}
+              className="btn-3d-neutral inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold text-neutral-800 dark:text-neutral-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              {activeScheduledFor ? <Clock className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
+              {busyAction === 'queue'
+                ? activeScheduledFor
+                  ? 'Scheduling...'
+                  : 'Queueing...'
+                : activeScheduledFor
+                  ? `Schedule Selected (${selectedEntries.length})`
+                  : `Queue Selected (${selectedEntries.length})`}
+            </button>
+          )}
 
           <button
             type="button"
-            disabled={selectedEntries.length === 0 || busyAction !== null || Boolean(scheduleError)}
-            onClick={handleQueueSelected}
+            disabled={playlist.entries.length === 0 || busyAction !== null || Boolean(scheduleError)}
+            onClick={handleDownloadAll}
             className="btn-3d-primary inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600"
           >
             {activeScheduledFor ? <Clock className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
-            {busyAction === 'queue'
+            {busyAction === 'all'
               ? activeScheduledFor
-                ? 'Scheduling...'
-                : 'Queueing...'
+                ? 'Scheduling All...'
+                : 'Queueing All...'
               : activeScheduledFor
-                ? `Schedule Selected (${selectedEntries.length})`
-                : `Queue Selected (${selectedEntries.length})`}
+                ? `Schedule All (${playlist.entries.length})`
+                : `Download All (${playlist.entries.length})`}
           </button>
         </div>
       </div>

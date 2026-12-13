@@ -51,9 +51,9 @@ const ALLOWED_MEDIA_TYPES = new Set(['video', 'audio', 'video-only']);
 
 const JOB_TTL_MS = 20 * 60 * 1000;
 const MAX_ACTIVE_JOBS = 4;
-const MAX_QUEUED_JOBS = 40;
+const MAX_QUEUED_JOBS = 200;
 const MAX_BULK_ITEMS = 25;
-const MAX_ZIP_ITEMS = 25;
+const MAX_ZIP_ITEMS = 200;
 
 interface FormatOption {
   id: string;
@@ -387,6 +387,13 @@ function detectFfmpegPath(): string | null {
   return null;
 }
 
+function getYtDlpJsRuntimeArgs(): string[] {
+  if (process.execPath && fs.existsSync(process.execPath)) {
+    return ['--js-runtimes', `node:${process.execPath}`];
+  }
+  return ['--js-runtimes', 'node'];
+}
+
 async function ensureYtDlpBinary(): Promise<string | null> {
   if (cachedYtDlpPath && fs.existsSync(cachedYtDlpPath)) {
     return cachedYtDlpPath;
@@ -505,6 +512,65 @@ function isBotCheckError(stderr: string): boolean {
     lower.includes('use --cookies') ||
     lower.includes('login_required')
   );
+}
+
+function classifyYtDlpError(stderr: string): {
+  errorCode: 'BOT_CHECK' | 'UNAVAILABLE' | 'FAILED';
+  errorMessage: string;
+  phaseText: string;
+} {
+  if (isBotCheckError(stderr)) {
+    return {
+      errorCode: 'BOT_CHECK',
+      errorMessage:
+        'YouTube requested bot verification for this server IP. Add or refresh a YouTube cookies.txt file in Settings or copy the ready-made yt-dlp command for your local terminal.',
+      phaseText: 'Verification required',
+    };
+  }
+  const lower = stderr.toLowerCase();
+  if (
+    lower.includes('private video') ||
+    lower.includes('video unavailable') ||
+    lower.includes('members-only') ||
+    lower.includes('age-restricted') ||
+    lower.includes('this live event will begin') ||
+    lower.includes('premieres in')
+  ) {
+    return {
+      errorCode: 'UNAVAILABLE',
+      errorMessage: 'This video is private, age-restricted, members-only, or unavailable.',
+      phaseText: 'Unavailable',
+    };
+  }
+  if (lower.includes('http error 403') || lower.includes('forbidden')) {
+    return {
+      errorCode: 'BOT_CHECK',
+      errorMessage:
+        'YouTube rejected the stream request (HTTP 403). Your session cookies may have expired—re-export cookies.txt in Settings or try again.',
+      phaseText: 'Access rejected',
+    };
+  }
+  if (lower.includes('requested format is not available')) {
+    return {
+      errorCode: 'FAILED',
+      errorMessage:
+        'The requested quality or format is not available for this video. Try a different resolution or MKV/WEBM container.',
+      phaseText: 'Format unavailable',
+    };
+  }
+  if (lower.includes('ffmpeg') || lower.includes('muxing') || lower.includes('postprocessing')) {
+    return {
+      errorCode: 'FAILED',
+      errorMessage:
+        'FFmpeg could not mux this stream into the selected container. Try switching to MKV or WEBM.',
+      phaseText: 'Muxing failed',
+    };
+  }
+  return {
+    errorCode: 'FAILED',
+    errorMessage: 'Download could not complete. Try a different resolution or container.',
+    phaseText: 'Failed',
+  };
 }
 
 function formatUploadDate(raw?: string | null): string | null {
@@ -1150,7 +1216,13 @@ async function inspectVideo(videoId: string, linkedPlaylistId: string | null): P
   const ytDlpBin = await ensureYtDlpBinary();
 
   if (ytDlpBin) {
-    const args = ['--dump-single-json', '--no-playlist', '--no-warnings', '--no-check-certificates'];
+    const args = [
+      '--dump-single-json',
+      '--no-playlist',
+      '--no-warnings',
+      '--no-check-certificates',
+      ...getYtDlpJsRuntimeArgs(),
+    ];
     const cookieInfo = getActiveCookieInfo();
     if (cookieInfo.path) {
       args.push('--cookies', cookieInfo.path);
@@ -1222,7 +1294,14 @@ async function inspectPlaylist(playlistId: string, linkedVideoId: string | null)
   const ytDlpBin = await ensureYtDlpBinary();
 
   if (ytDlpBin) {
-    const args = ['--flat-playlist', '--dump-single-json', '--no-warnings', '--playlist-end', '200'];
+    const args = [
+      '--flat-playlist',
+      '--dump-single-json',
+      '--no-warnings',
+      '--playlist-end',
+      '200',
+      ...getYtDlpJsRuntimeArgs(),
+    ];
     const cookieInfo = getActiveCookieInfo();
     if (cookieInfo.path) {
       args.push('--cookies', cookieInfo.path);
@@ -1663,6 +1742,7 @@ function buildYtDlpDownloadArgs(opts: {
     '--newline',
     '--no-warnings',
     '--no-check-certificates',
+    ...getYtDlpJsRuntimeArgs(),
     '-o',
     opts.outputTemplate,
   ];
@@ -1729,27 +1809,25 @@ function buildYtDlpDownloadArgs(opts: {
           : '0';
       args.push('-f', 'bestaudio/best', '-x', '--audio-format', opts.container, '--audio-quality', audioQualityArg);
     } else if (opts.mediaType === 'video-only') {
+      const heightCap = opts.resolution === 'best' ? '' : `[height<=${opts.resolution}]`;
+      const fallbackSelector = `bestvideo${heightCap}/best${heightCap}/best`;
       const selector =
         opts.formatId && FORMAT_ID_RE.test(opts.formatId)
-          ? opts.formatId
-          : opts.resolution === 'best'
-            ? 'bestvideo/best'
-            : `bestvideo[height<=${opts.resolution}]/best[height<=${opts.resolution}]`;
+          ? `${opts.formatId}/${fallbackSelector}`
+          : fallbackSelector;
       args.push('-f', selector);
     } else {
+      const heightCap = opts.resolution === 'best' ? '' : `[height<=${opts.resolution}]`;
+      const mp4Fallback = `bestvideo${heightCap}[ext=mp4]+bestaudio[ext=m4a]/bestvideo${heightCap}+bestaudio[ext=m4a]/bestvideo${heightCap}+bestaudio/best${heightCap}/best`;
+      const genericFallback = `bestvideo${heightCap}+bestaudio/best${heightCap}/best`;
       let selector: string;
       if (opts.formatId && FORMAT_ID_RE.test(opts.formatId)) {
-        selector = `${opts.formatId}+bestaudio/best`;
-      } else if (opts.resolution === 'best') {
         selector =
           opts.container === 'mp4'
-            ? 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best'
-            : 'bestvideo+bestaudio/best';
+            ? `${opts.formatId}+bestaudio[ext=m4a]/${opts.formatId}+bestaudio/${mp4Fallback}`
+            : `${opts.formatId}+bestaudio/${genericFallback}`;
       } else {
-        selector =
-          opts.container === 'mp4'
-            ? `bestvideo[height<=${opts.resolution}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${opts.resolution}]+bestaudio/best[height<=${opts.resolution}]`
-            : `bestvideo[height<=${opts.resolution}]+bestaudio/best[height<=${opts.resolution}]`;
+        selector = opts.container === 'mp4' ? mp4Fallback : genericFallback;
       }
       args.push('-f', selector, '--merge-output-format', opts.container);
     }
@@ -2125,20 +2203,10 @@ async function runSingleDownloadJob(job: JobRecord, formatId?: string | null): P
       }
 
       job.status = 'error';
-      if (isBotCheckError(stderrBuf)) {
-        job.errorCode = 'BOT_CHECK';
-        job.errorMessage =
-          'YouTube requested bot verification for this server IP. Add a YouTube cookies.txt file in Cookies settings or copy the ready-made yt-dlp command for your local terminal.';
-        job.phaseText = 'Verification required';
-      } else if (stderrBuf.toLowerCase().includes('private') || stderrBuf.toLowerCase().includes('unavailable')) {
-        job.errorCode = 'UNAVAILABLE';
-        job.errorMessage = 'This video is private, age-restricted, or unavailable.';
-        job.phaseText = 'Unavailable';
-      } else {
-        job.errorCode = 'FAILED';
-        job.errorMessage = 'Download could not complete. Try a different resolution or container.';
-        job.phaseText = 'Failed';
-      }
+      const classified = classifyYtDlpError(stderrBuf);
+      job.errorCode = classified.errorCode;
+      job.errorMessage = classified.errorMessage;
+      job.phaseText = classified.phaseText;
       job.updatedAt = Date.now();
       resolve();
     });
@@ -2927,6 +2995,155 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // 5c. Fast batch queue for inspected playlists (up to MAX_QUEUED_JOBS items in one request)
+  app.post('/api/jobs/playlist-batch', async (req: Request, res: Response) => {
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    const resolution = typeof req.body?.resolution === 'string' ? req.body.resolution.trim() : '1080';
+    const mediaType = typeof req.body?.mediaType === 'string' ? req.body.mediaType.trim() : 'video';
+    const container =
+      typeof req.body?.container === 'string'
+        ? req.body.container.trim().toLowerCase()
+        : mediaType === 'audio'
+          ? 'mp3'
+          : 'mp4';
+    const parsedLimit = parseRateLimitKbps(req.body?.rateLimitKbps);
+    const parsedBitrate = parseAudioBitrateKbps(req.body?.audioBitrateKbps);
+    const parsedSubs = parseSubtitleOptions(
+      req.body?.subtitles,
+      (ALLOWED_MEDIA_TYPES.has(mediaType) ? mediaType : 'video') as 'video' | 'audio' | 'video-only'
+    );
+    const parsedThumb = parseThumbnailOptions(req.body?.thumbnailOption);
+    const parsedSchedule = parseScheduledFor(req.body?.scheduledFor);
+
+    if (rawItems.length === 0 || rawItems.length > MAX_QUEUED_JOBS) {
+      res.status(400).json({ error: `Select between 1 and ${MAX_QUEUED_JOBS} videos to queue.` });
+      return;
+    }
+    if (!ALLOWED_MEDIA_TYPES.has(mediaType)) {
+      res.status(400).json({ error: 'Unsupported media type.' });
+      return;
+    }
+    if (!ALLOWED_RESOLUTIONS.has(resolution)) {
+      res.status(400).json({ error: 'Unsupported resolution option.' });
+      return;
+    }
+    if (mediaType === 'audio' ? !ALLOWED_AUDIO_CONTAINERS.has(container) : !ALLOWED_VIDEO_CONTAINERS.has(container)) {
+      res.status(400).json({ error: 'Unsupported container format.' });
+      return;
+    }
+    if (!parsedLimit.valid) {
+      res.status(400).json({ error: 'Speed limit must be between 64 KB/s and 200 MB/s (or unlimited).' });
+      return;
+    }
+    if (!parsedBitrate.valid) {
+      res.status(400).json({ error: 'Audio bitrate must be 64, 96, 128, 192, 256, or 320 kbps.' });
+      return;
+    }
+    if (!parsedSubs.valid) {
+      res.status(400).json({ error: parsedSubs.error });
+      return;
+    }
+    if (!parsedThumb.valid) {
+      res.status(400).json({ error: parsedThumb.error });
+      return;
+    }
+    if (!parsedSchedule.valid) {
+      res.status(400).json({ error: parsedSchedule.error });
+      return;
+    }
+
+    const queuedOrActiveCount = Array.from(jobs.values()).filter(
+      (j) =>
+        j.status === 'scheduled' ||
+        j.status === 'queued' ||
+        j.status === 'downloading' ||
+        j.status === 'merging' ||
+        j.status === 'packaging'
+    ).length;
+    const remainingCapacity = MAX_QUEUED_JOBS - queuedOrActiveCount;
+    if (remainingCapacity <= 0) {
+      res.status(429).json({
+        error: `Download queue is full (${MAX_QUEUED_JOBS} scheduled, queued, and active jobs max). Wait for some to finish.`,
+      });
+      return;
+    }
+
+    const validatedItems: Array<{ videoId: string; title: string }> = [];
+    const seen = new Set<string>();
+    for (const raw of rawItems) {
+      const vid = typeof raw?.videoId === 'string' ? raw.videoId.trim() : '';
+      if (!VIDEO_ID_RE.test(vid) || seen.has(vid)) continue;
+      seen.add(vid);
+      const safeTitle =
+        typeof raw?.title === 'string' && raw.title.trim()
+          ? raw.title.trim().slice(0, 180)
+          : `YouTube Video (${vid})`;
+      validatedItems.push({ videoId: vid, title: safeTitle });
+    }
+
+    if (validatedItems.length === 0) {
+      res.status(400).json({ error: 'No valid video IDs provided.' });
+      return;
+    }
+
+    const targetItems = validatedItems.slice(0, remainingCapacity);
+    const createdJobs: JobRecord[] = [];
+    const baseTime = Date.now();
+    const scheduledFor = parsedSchedule.value;
+
+    targetItems.forEach((item, idx) => {
+      const jobId = crypto.randomUUID();
+      const jobDir = ensureContainedPath(path.join(JOBS_DIR, jobId), JOBS_DIR);
+      const createdAt = baseTime + idx;
+
+      const job: JobRecord = {
+        id: jobId,
+        kind: 'single',
+        videoId: item.videoId,
+        title: item.title,
+        thumbnail: `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`,
+        resolution,
+        mediaType: mediaType as 'video' | 'audio' | 'video-only',
+        container,
+        audioBitrateKbps: mediaType === 'audio' ? parsedBitrate.value : null,
+        rateLimitKbps: parsedLimit.value,
+        subtitles: parsedSubs.value,
+        thumbnailOption: parsedThumb.value,
+        audioTrim: null,
+        status: scheduledFor !== null ? 'scheduled' : 'queued',
+        scheduledFor,
+        pendingFormatId: null,
+        progress: 0,
+        speed: null,
+        speedBytesPerSec: null,
+        eta: null,
+        phaseText: scheduledFor !== null ? 'Scheduled for off-peak run' : 'Queued',
+        filePath: null,
+        fileName: null,
+        fileSize: null,
+        errorMessage: null,
+        errorCode: null,
+        createdAt,
+        updatedAt: createdAt,
+        jobDir,
+      };
+
+      jobs.set(jobId, job);
+      createdJobs.push(job);
+      if (scheduledFor !== null) {
+        scheduleJobExecution(job, scheduledFor);
+      } else {
+        enqueueSingleDownloadJob(job, null);
+      }
+    });
+
+    res.status(202).json({
+      jobs: createdJobs.map(serializeJob),
+      queuedCount: createdJobs.length,
+      trimmedByCapacity: validatedItems.length - targetItems.length,
+    });
+  });
+
   // 6. Create playlist ZIP batch job
   app.post('/api/playlist-zip', async (req: Request, res: Response) => {
     const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
@@ -3062,7 +3279,7 @@ async function startServer(): Promise<void> {
   app.get('/api/jobs', (_req: Request, res: Response) => {
     const list = Array.from(jobs.values())
       .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, 40)
+      .slice(0, 200)
       .map(serializeJob);
     res.json({ jobs: list });
   });
@@ -3081,8 +3298,8 @@ async function startServer(): Promise<void> {
     res.json(serializeJob(job));
   });
 
-  // 8. Download completed file
-  app.get('/api/jobs/:jobId/file', async (req: Request, res: Response) => {
+  // 8. Download completed file (with HEAD support for client integrity checks)
+  const serveJobFile = async (req: Request, res: Response, headOnly: boolean) => {
     const { jobId } = req.params;
     if (!UUID_RE.test(jobId)) {
       res.status(400).json({ error: 'Invalid job ID.' });
@@ -3102,18 +3319,58 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    if (!fs.existsSync(safePath)) {
+    const stat = await fsp.stat(safePath).catch(() => null);
+    if (!stat || !stat.isFile() || stat.size <= 0) {
       res.status(404).json({ error: 'File no longer exists on server.' });
       return;
     }
 
+    const ext = path.extname(job.fileName).toLowerCase();
+    const mimeByExt: Record<string, string> = {
+      '.mp4': 'video/mp4',
+      '.mkv': 'video/x-matroska',
+      '.webm': 'video/webm',
+      '.mp3': 'audio/mpeg',
+      '.m4a': 'audio/mp4',
+      '.opus': 'audio/opus',
+      '.zip': 'application/zip',
+      '.srt': 'application/x-subrip',
+      '.vtt': 'text/vtt; charset=utf-8',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.png': 'image/png',
+    };
+    const contentType = mimeByExt[ext] || 'application/octet-stream';
+
     const asciiFallback = sanitizeFilename(job.fileName, 'download').replace(/[^\x20-\x7E]/g, '_');
     const encodedUtf8 = encodeURIComponent(job.fileName);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader(
       'Content-Disposition',
       `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`
     );
+
+    if (headOnly) {
+      res.status(200).end();
+      return;
+    }
     res.sendFile(safePath);
+  };
+
+  app.head('/api/jobs/:jobId/file', (req: Request, res: Response) => {
+    serveJobFile(req, res, true).catch(() => {
+      if (!res.headersSent) res.status(500).end();
+    });
+  });
+
+  app.get('/api/jobs/:jobId/file', (req: Request, res: Response) => {
+    serveJobFile(req, res, false).catch(() => {
+      if (!res.headersSent) res.status(500).json({ error: 'Could not read download file.' });
+    });
   });
 
   // 8b. Start a scheduled job immediately

@@ -54,6 +54,8 @@ interface DownloadQueueProps {
   onRunJobNow: (jobId: string) => Promise<void>;
   onRescheduleJob: (jobId: string, scheduledFor: number) => Promise<void>;
   onRunAllScheduledNow: () => Promise<void>;
+  savingJobIds: Set<string>;
+  savedJobIds: Set<string>;
   onSaveFile: (job: DownloadJob) => void;
   onOpenCookiesModal: () => void;
   onOpenBulkImport: () => void;
@@ -77,6 +79,8 @@ export function DownloadQueue({
   onRunJobNow,
   onRescheduleJob,
   onRunAllScheduledNow,
+  savingJobIds,
+  savedJobIds,
   onSaveFile,
   onOpenCookiesModal,
   onOpenBulkImport,
@@ -603,7 +607,13 @@ export function DownloadQueue({
                         {isReady && (
                           <>
                             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-500" />
-                            <span className="text-emerald-700 dark:text-emerald-400">{job.phaseText}</span>
+                            <span className="text-emerald-700 dark:text-emerald-400">
+                              {savingJobIds.has(job.id)
+                                ? 'Transferring file to your device...'
+                                : savedJobIds.has(job.id)
+                                  ? `${job.phaseText} · Saved to device`
+                                  : job.phaseText}
+                            </span>
                           </>
                         )}
                         {isError && (
@@ -647,11 +657,24 @@ export function DownloadQueue({
                     {isReady && (
                       <button
                         type="button"
+                        disabled={savingJobIds.has(job.id)}
                         onClick={() => onSaveFile(job)}
-                        className="btn-3d-primary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap"
+                        className={`${
+                          savedJobIds.has(job.id)
+                            ? 'btn-3d-neutral text-neutral-800 dark:text-neutral-200'
+                            : 'btn-3d-primary text-white'
+                        } inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold disabled:opacity-60 whitespace-nowrap`}
                       >
-                        <Download className="h-3.5 w-3.5" />
-                        Save File
+                        {savingJobIds.has(job.id) ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        {savingJobIds.has(job.id)
+                          ? 'Saving...'
+                          : savedJobIds.has(job.id)
+                            ? 'Save Again'
+                            : 'Save File'}
                       </button>
                     )}
 
