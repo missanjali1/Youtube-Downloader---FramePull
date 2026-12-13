@@ -1,10 +1,12 @@
 
 FROM node:22-bookworm-slim
 
+# Install Python, FFmpeg and required system tools
 RUN apt-get update && apt-get install -y \
     ffmpeg \
     python3 \
     python3-pip \
+    python-is-python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
