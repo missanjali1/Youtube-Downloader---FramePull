@@ -1,15 +1,23 @@
 import { useRef, useState } from 'react';
 import { CheckCircle2, KeyRound, Trash2, Upload, X } from 'lucide-react';
 import type { ServerCapabilities } from '../types/media';
+import { DiskSpaceIndicator } from './DiskSpaceIndicator';
 
 interface CookiesModalProps {
   open: boolean;
   capabilities: ServerCapabilities | null;
   onClose: () => void;
   onUpdated: () => Promise<void>;
+  onRefreshCapabilities: () => Promise<void>;
 }
 
-export function CookiesModal({ open, capabilities, onClose, onUpdated }: CookiesModalProps) {
+export function CookiesModal({
+  open,
+  capabilities,
+  onClose,
+  onUpdated,
+  onRefreshCapabilities,
+}: CookiesModalProps) {
   const [content, setContent] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -75,11 +83,11 @@ export function CookiesModal({ open, capabilities, onClose, onUpdated }: Cookies
       role="dialog"
       aria-modal="true"
       aria-labelledby="cookies-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-6 space-y-5 shadow-xl"
+        className="surface-3d-modal w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl p-6 space-y-5"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4">
@@ -88,11 +96,11 @@ export function CookiesModal({ open, capabilities, onClose, onUpdated }: Cookies
               id="cookies-modal-title"
               className="font-display text-lg font-bold text-neutral-900 dark:text-neutral-50"
             >
-              YouTube Session Cookies
+              Settings &amp; Session Cookies
             </h3>
             <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-400">
-              Optional. Provide a Netscape-format <span className="font-mono">cookies.txt</span> file if YouTube asks
-              this server IP to confirm you are not a bot, or to access age-gated videos.
+              Monitor available temporary disk space and optionally provide a Netscape{' '}
+              <span className="font-mono">cookies.txt</span> file for YouTube bot verification or age-gated videos.
             </p>
           </div>
           <button
@@ -104,6 +112,17 @@ export function CookiesModal({ open, capabilities, onClose, onUpdated }: Cookies
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        <DiskSpaceIndicator
+          diskSpace={capabilities?.diskSpace ?? null}
+          onRefresh={onRefreshCapabilities}
+          variant="inline"
+        />
+
+        <div className="border-t border-neutral-200 dark:border-neutral-800 pt-4 space-y-4">
+          <h4 className="font-display text-sm font-bold text-neutral-900 dark:text-neutral-100">
+            YouTube Session Cookies
+          </h4>
 
         {capabilities?.cookiesConfigured && (
           <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-3.5 py-2.5 text-xs">
@@ -159,7 +178,7 @@ export function CookiesModal({ open, capabilities, onClose, onUpdated }: Cookies
               setError(null);
             }}
             placeholder={'# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1799999999\tPREF\t...'}
-            className="w-full rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 p-3 font-mono text-xs text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:border-red-600 focus:bg-white dark:focus:bg-neutral-950 focus:outline-none"
+            className="input-3d-well w-full rounded-lg p-3 font-mono text-xs text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-none"
           />
 
           <p className="text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
@@ -184,7 +203,7 @@ export function CookiesModal({ open, capabilities, onClose, onUpdated }: Cookies
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-neutral-200 dark:border-neutral-800 px-4 py-2 text-xs font-semibold text-neutral-700 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800 transition-colors"
+            className="btn-3d-neutral rounded-lg px-4 py-2 text-xs font-semibold text-neutral-700 dark:text-neutral-200"
           >
             Close
           </button>
@@ -192,11 +211,12 @@ export function CookiesModal({ open, capabilities, onClose, onUpdated }: Cookies
             type="button"
             disabled={saving || !content.trim()}
             onClick={handleSave}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 transition-colors"
+            className="btn-3d-primary inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
           >
             <KeyRound className="h-3.5 w-3.5" />
             {saving ? 'Saving...' : 'Save Session Cookies'}
           </button>
+        </div>
         </div>
       </div>
     </div>

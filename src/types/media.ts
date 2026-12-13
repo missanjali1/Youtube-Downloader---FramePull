@@ -2,6 +2,7 @@ export type MediaType = 'video' | 'audio' | 'video-only';
 export type VideoContainer = 'mp4' | 'mkv' | 'webm';
 export type AudioContainer = 'mp3' | 'm4a' | 'opus';
 export type ContainerFormat = VideoContainer | AudioContainer;
+export type AudioBitrateKbps = 96 | 128 | 192 | 256 | 320;
 
 export interface FormatOption {
   id: string;
@@ -35,6 +36,31 @@ export interface SubtitleSelection {
   langs: string[];
   format: SubtitleFormat;
   mode: SubtitleDeliveryMode;
+}
+
+export type ThumbnailFormat = 'jpg' | 'webp';
+export type ThumbnailDeliveryMode = 'sidecar' | 'embed';
+
+export interface ThumbnailSelection {
+  format: ThumbnailFormat;
+  mode: ThumbnailDeliveryMode;
+}
+
+export interface AudioTrimSelection {
+  startSeconds: number;
+  endSeconds: number | null;
+}
+
+export interface ExportPreset {
+  id: string;
+  name: string;
+  mediaType: MediaType;
+  resolution: string;
+  container: ContainerFormat;
+  audioBitrateKbps: AudioBitrateKbps;
+  subtitles: SubtitleSelection | null;
+  thumbnailOption: ThumbnailSelection | null;
+  builtIn?: boolean;
 }
 
 export interface VideoMetadata {
@@ -99,11 +125,16 @@ export interface DownloadJob {
   resolution: string;
   mediaType: MediaType;
   container: string;
+  audioBitrateKbps: number | null;
   rateLimitKbps: number | null;
   subtitles: SubtitleSelection | null;
-  status: 'queued' | 'downloading' | 'merging' | 'packaging' | 'ready' | 'error' | 'cancelled';
+  thumbnailOption: ThumbnailSelection | null;
+  audioTrim: AudioTrimSelection | null;
+  status: 'scheduled' | 'queued' | 'downloading' | 'merging' | 'packaging' | 'ready' | 'error' | 'cancelled';
+  scheduledFor: number | null;
   progress: number;
   speed: string | null;
+  speedBytesPerSec: number | null;
   eta: string | null;
   phaseText: string;
   fileName: string | null;
@@ -124,6 +155,15 @@ export interface BandwidthPreset {
   description: string;
 }
 
+export interface BandwidthSample {
+  timestamp: number;
+  label: string;
+  bytesPerSec: number;
+  mbps: number;
+  activeDownloads: number;
+  capMbps: number | null;
+}
+
 export interface HistoryItem {
   id: string;
   title: string;
@@ -137,6 +177,15 @@ export interface HistoryItem {
   timestamp: number;
 }
 
+export type DiskSpaceLevel = 'ok' | 'low' | 'critical';
+
+export interface DiskSpaceInfo {
+  availableBytes: number;
+  totalBytes: number;
+  usedByJobsBytes: number;
+  level: DiskSpaceLevel;
+}
+
 export interface ServerCapabilities {
   ffmpeg: boolean;
   ytDlp: boolean;
@@ -144,4 +193,5 @@ export interface ServerCapabilities {
   cookiesConfigured: boolean;
   cookieSource: 'session' | 'env' | 'none';
   cookieLineCount: number;
+  diskSpace: DiskSpaceInfo | null;
 }

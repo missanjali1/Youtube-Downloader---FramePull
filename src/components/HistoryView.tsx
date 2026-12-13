@@ -52,14 +52,14 @@ export function HistoryView({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search history..."
-                className="h-9 w-full rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 pl-8 pr-3 text-xs text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:border-red-600 focus:outline-none"
+                className="input-3d-well h-9 w-full rounded-lg pl-8 pr-3 text-xs text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-none"
               />
             </div>
 
             <button
               type="button"
               onClick={onClearHistory}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2 text-xs font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-100 transition-colors whitespace-nowrap shrink-0"
+              className="btn-3d-neutral inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-neutral-600 hover:text-neutral-900 dark:text-neutral-300 dark:hover:text-neutral-100 whitespace-nowrap shrink-0"
             >
               <Trash2 className="h-3.5 w-3.5" />
               Clear all
@@ -69,7 +69,7 @@ export function HistoryView({
       </div>
 
       {items.length === 0 ? (
-        <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 py-16 px-6 text-center space-y-3">
+        <div className="surface-3d rounded-xl py-16 px-6 text-center space-y-3">
           <p className="font-display text-lg font-semibold text-neutral-900 dark:text-neutral-100">
             No downloads recorded yet
           </p>
@@ -80,14 +80,14 @@ export function HistoryView({
             <button
               type="button"
               onClick={onGoToDownloader}
-              className="inline-flex items-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 transition-colors"
+              className="btn-3d-primary inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold text-white"
             >
               Analyze a URL
             </button>
           </div>
         </div>
       ) : (
-        <div className="overflow-hidden rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950">
+        <div className="surface-3d overflow-hidden rounded-xl">
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left text-sm">
               <thead>

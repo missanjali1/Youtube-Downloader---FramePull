@@ -27,11 +27,307 @@
   }
 }
 
+/* ==========================================================================
+   FramePull Tactile 3D Spatial Design System
+   Single-elevation hardware depth, beveled rims, recessed wells & push keys
+   ========================================================================== */
+
+.studio-3d-canvas {
+  background-color: #F3F4F7;
+  background-image:
+    radial-gradient(ellipse 80% 50% at 50% -12%, rgba(220, 38, 38, 0.065), transparent 62%),
+    linear-gradient(to right, rgba(15, 23, 42, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 23, 42, 0.035) 1px, transparent 1px);
+  background-size: 100% 100%, 40px 40px, 40px 40px;
+  background-position: top center, center top, center top;
+}
+
+.dark .studio-3d-canvas {
+  background-color: #090C13;
+  background-image:
+    radial-gradient(ellipse 75% 48% at 50% -10%, rgba(220, 38, 38, 0.11), transparent 62%),
+    linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 100% 100%, 40px 40px, 40px 40px;
+  background-position: top center, center top, center top;
+}
+
+/* 3D Floating Header Deck (No backdrop-blur to stay WebGL-safe) */
+.header-3d {
+  background: linear-gradient(180deg, #FFFFFF 0%, #F7F8FA 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1px 0 rgba(15, 23, 42, 0.08),
+    0 10px 26px -14px rgba(15, 23, 42, 0.2);
+}
+
+.dark .header-3d {
+  background: linear-gradient(180deg, #131824 0%, #0E121C 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.65),
+    0 14px 30px -12px rgba(0, 0, 0, 0.72);
+}
+
+/* Physical 3D Extruded Surface Card */
+.surface-3d {
+  background: linear-gradient(180deg, #FFFFFF 0%, #FAFBFD 100%);
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -2px 0 rgba(15, 23, 42, 0.05),
+    0 3px 0 rgba(15, 23, 42, 0.06),
+    0 14px 28px -16px rgba(15, 23, 42, 0.22);
+}
+
+.dark .surface-3d {
+  background: linear-gradient(180deg, #141925 0%, #0F131D 100%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.55),
+    0 3px 0 rgba(0, 0, 0, 0.45),
+    0 18px 34px -16px rgba(0, 0, 0, 0.78);
+}
+
+/* Deeper 3D Modal Chassis */
+.surface-3d-modal {
+  background: linear-gradient(180deg, #FFFFFF 0%, #F9FAFC 100%);
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    inset 0 -3px 0 rgba(15, 23, 42, 0.06),
+    0 5px 0 rgba(15, 23, 42, 0.08),
+    0 28px 60px -16px rgba(15, 23, 42, 0.38);
+}
+
+.dark .surface-3d-modal {
+  background: linear-gradient(180deg, #161C29 0%, #10141F 100%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    inset 0 -3px 0 rgba(0, 0, 0, 0.65),
+    0 5px 0 rgba(0, 0, 0, 0.55),
+    0 32px 68px -14px rgba(0, 0, 0, 0.88);
+}
+
+/* Recessed 3D Slot / Input Well */
+.input-3d-well {
+  background: linear-gradient(180deg, #F3F4F6 0%, #FFFFFF 28%);
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  box-shadow:
+    inset 0 2px 5px rgba(15, 23, 42, 0.08),
+    0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.dark .input-3d-well {
+  background: linear-gradient(180deg, #090C12 0%, #0E121B 36%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.68),
+    0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Recessed Segmented Switch Tray */
+.tray-3d {
+  background: linear-gradient(180deg, #E8EBF0 0%, #F1F3F6 100%);
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  box-shadow:
+    inset 0 2px 4px rgba(15, 23, 42, 0.08),
+    0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+.dark .tray-3d {
+  background: linear-gradient(180deg, #0A0D14 0%, #101520 100%);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.65),
+    0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+/* Raised 3D Active Segment Keycap */
+.segment-3d-active {
+  background: linear-gradient(180deg, #FFFFFF 0%, #F7F8FA 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 2px 0 rgba(15, 23, 42, 0.1),
+    0 4px 8px -3px rgba(15, 23, 42, 0.18);
+}
+
+.dark .segment-3d-active {
+  background: linear-gradient(180deg, #252E40 0%, #1B2230 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 2px 0 rgba(0, 0, 0, 0.6),
+    0 4px 10px -3px rgba(0, 0, 0, 0.65);
+}
+
+/* Tactile 3D Crimson Primary Push Button */
+.btn-3d-primary {
+  background: linear-gradient(180deg, #EF3A3A 0%, #DC2626 52%, #C51E1E 100%);
+  border: 1px solid rgba(153, 27, 27, 0.55);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    0 3px 0 #991B1B,
+    0 8px 18px -6px rgba(220, 38, 38, 0.45);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 120ms cubic-bezier(0.16, 1, 0.3, 1), filter 120ms ease;
+}
+
+.btn-3d-primary:hover:not(:disabled) {
+  filter: brightness(1.04);
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.36),
+    0 4px 0 #991B1B,
+    0 12px 22px -6px rgba(220, 38, 38, 0.55);
+}
+
+.btn-3d-primary:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.25),
+    0 1px 0 #991B1B,
+    0 3px 8px -3px rgba(220, 38, 38, 0.35);
+}
+
+/* Tactile 3D Dark / Contrast Action Button (Top bar Paste URL) */
+.btn-3d-contrast {
+  background: linear-gradient(180deg, #262D3D 0%, #141923 100%);
+  border: 1px solid rgba(15, 23, 42, 0.85);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 3px 0 #090C12,
+    0 8px 16px -6px rgba(15, 23, 42, 0.45);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.btn-3d-contrast:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 4px 0 #090C12,
+    0 10px 20px -6px rgba(15, 23, 42, 0.55);
+}
+
+.btn-3d-contrast:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.35),
+    0 1px 0 #090C12;
+}
+
+.dark .btn-3d-contrast {
+  background: linear-gradient(180deg, #FFFFFF 0%, #E7EAF0 100%);
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 3px 0 #94A3B8,
+    0 8px 18px -6px rgba(0, 0, 0, 0.65);
+}
+
+.dark .btn-3d-contrast:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 4px 0 #94A3B8,
+    0 12px 22px -6px rgba(0, 0, 0, 0.75);
+}
+
+.dark .btn-3d-contrast:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 1px 2px rgba(15, 23, 42, 0.18),
+    0 1px 0 #94A3B8;
+}
+
+/* Tactile 3D Neutral Secondary Push Button */
+.btn-3d-neutral {
+  background: linear-gradient(180deg, #FFFFFF 0%, #F3F5F8 100%);
+  border: 1px solid rgba(15, 23, 42, 0.13);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 3px 0 rgba(15, 23, 42, 0.1),
+    0 6px 12px -6px rgba(15, 23, 42, 0.18);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.btn-3d-neutral:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 4px 0 rgba(15, 23, 42, 0.12),
+    0 10px 16px -6px rgba(15, 23, 42, 0.22);
+}
+
+.btn-3d-neutral:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 1px 2px rgba(15, 23, 42, 0.1),
+    0 1px 0 rgba(15, 23, 42, 0.1);
+}
+
+.dark .btn-3d-neutral {
+  background: linear-gradient(180deg, #1E2534 0%, #151B27 100%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 3px 0 #070A0F,
+    0 8px 16px -6px rgba(0, 0, 0, 0.65);
+}
+
+.dark .btn-3d-neutral:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 4px 0 #070A0F,
+    0 10px 20px -6px rgba(0, 0, 0, 0.78);
+}
+
+.dark .btn-3d-neutral:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.5),
+    0 1px 0 #070A0F;
+}
+
+/* Sculpted 3D Keycap */
+.kbd-3d {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 2px 0 rgba(15, 23, 42, 0.14);
+}
+
+.dark .kbd-3d {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 2px 0 rgba(0, 0, 0, 0.72);
+}
+
+/* Interactive 3D Perspective Tilt Card */
+.tilt-card-3d {
+  transform-style: preserve-3d;
+  will-change: transform;
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.tilt-card-3d-glare {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  opacity: 0;
+  transition: opacity 200ms ease;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .tilt-card-3d {
+    transform: none !important;
   }
 }

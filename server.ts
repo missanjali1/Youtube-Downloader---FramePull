@@ -46,10 +46,13 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const ALLOWED_RESOLUTIONS = new Set(['best', '4320', '2160', '1440', '1080', '720', '480', '360']);
 const ALLOWED_VIDEO_CONTAINERS = new Set(['mp4', 'mkv', 'webm']);
 const ALLOWED_AUDIO_CONTAINERS = new Set(['mp3', 'm4a', 'opus']);
+const ALLOWED_AUDIO_BITRATES = new Set([64, 96, 128, 192, 256, 320]);
 const ALLOWED_MEDIA_TYPES = new Set(['video', 'audio', 'video-only']);
 
 const JOB_TTL_MS = 20 * 60 * 1000;
 const MAX_ACTIVE_JOBS = 4;
+const MAX_QUEUED_JOBS = 40;
+const MAX_BULK_ITEMS = 25;
 const MAX_ZIP_ITEMS = 25;
 
 interface FormatOption {
@@ -81,6 +84,23 @@ interface SubtitleOptions {
   langs: string[];
   format: 'srt' | 'vtt';
   mode: 'with-media' | 'embed' | 'subtitles-only';
+}
+
+interface ThumbnailOptions {
+  format: 'jpg' | 'webp';
+  mode: 'sidecar' | 'embed';
+}
+
+interface AudioTrimOptions {
+  startSeconds: number;
+  endSeconds: number | null;
+}
+
+interface DiskSpaceInfo {
+  availableBytes: number;
+  totalBytes: number;
+  usedByJobsBytes: number;
+  level: 'ok' | 'low' | 'critical';
 }
 
 interface VideoMetadata {
@@ -143,11 +163,19 @@ interface JobRecord {
   resolution: string;
   mediaType: 'video' | 'audio' | 'video-only';
   container: string;
+  audioBitrateKbps: number | null;
   rateLimitKbps: number | null;
   subtitles: SubtitleOptions | null;
-  status: 'queued' | 'downloading' | 'merging' | 'packaging' | 'ready' | 'error' | 'cancelled';
+  thumbnailOption: ThumbnailOptions | null;
+  audioTrim: AudioTrimOptions | null;
+  status: 'scheduled' | 'queued' | 'downloading' | 'merging' | 'packaging' | 'ready' | 'error' | 'cancelled';
+  scheduledFor: number | null;
+  scheduleTimer?: ReturnType<typeof setTimeout> | null;
+  pendingFormatId?: string | null;
+  pendingZipItems?: Array<{ videoId: string; title: string }>;
   progress: number;
   speed: string | null;
+  speedBytesPerSec: number | null;
   eta: string | null;
   phaseText: string;
   filePath: string | null;
@@ -165,6 +193,8 @@ interface JobRecord {
 }
 
 const jobs = new Map<string, JobRecord>();
+const pendingSingleJobs: Array<{ job: JobRecord; formatId?: string | null }> = [];
+let runningSingleJobs = 0;
 let cachedYtDlpPath: string | null = null;
 let cachedYtDlpVersion: string | null = null;
 let cachedFfmpegPath: string | null = null;
@@ -252,6 +282,53 @@ async function ensureDirs(): Promise<void> {
   await fsp.mkdir(JOBS_DIR, { recursive: true, mode: 0o700 });
   await fsp.mkdir(BIN_DIR, { recursive: true, mode: 0o755 });
   await syncEnvCookiesFile();
+}
+
+async function computeDirSizeBytes(dirPath: string): Promise<number> {
+  let total = 0;
+  try {
+    const entries = await fsp.readdir(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = ensureContainedPath(path.join(dirPath, entry.name), JOBS_DIR);
+      if (entry.isDirectory()) {
+        total += await computeDirSizeBytes(full);
+      } else if (entry.isFile()) {
+        const stat = await fsp.stat(full).catch(() => null);
+        if (stat) total += stat.size;
+      }
+    }
+  } catch {
+    // ignore transient directory changes
+  }
+  return total;
+}
+
+const LOW_DISK_THRESHOLD_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB
+const CRITICAL_DISK_THRESHOLD_BYTES = 1 * 1024 * 1024 * 1024; // 1 GB
+
+async function getDiskSpaceInfo(): Promise<DiskSpaceInfo | null> {
+  try {
+    await fsp.mkdir(JOBS_DIR, { recursive: true, mode: 0o700 });
+    const stats = await fsp.statfs(JOBS_DIR);
+    const bsize = Number(stats.bsize) || 4096;
+    const availableBytes = Math.max(0, Math.round(Number(stats.bavail) * bsize));
+    const totalBytes = Math.max(availableBytes, Math.round(Number(stats.blocks) * bsize));
+    const usedByJobsBytes = await computeDirSizeBytes(JOBS_DIR);
+    const level: 'ok' | 'low' | 'critical' =
+      availableBytes < CRITICAL_DISK_THRESHOLD_BYTES
+        ? 'critical'
+        : availableBytes < LOW_DISK_THRESHOLD_BYTES
+          ? 'low'
+          : 'ok';
+    return {
+      availableBytes,
+      totalBytes,
+      usedByJobsBytes,
+      level,
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function syncEnvCookiesFile(): Promise<void> {
@@ -1298,15 +1375,288 @@ function parseRateLimitKbps(raw: unknown): { valid: true; value: number | null }
   return { valid: true, value: rounded };
 }
 
+function parseAudioBitrateKbps(raw: unknown): { valid: true; value: number | null } | { valid: false } {
+  if (raw === null || raw === undefined || raw === '') {
+    return { valid: true, value: null };
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return { valid: false };
+  }
+  const rounded = Math.round(raw);
+  if (!ALLOWED_AUDIO_BITRATES.has(rounded)) {
+    return { valid: false };
+  }
+  return { valid: true, value: rounded };
+}
+
+const ALLOWED_THUMBNAIL_FORMATS = new Set(['jpg', 'webp']);
+const ALLOWED_THUMBNAIL_MODES = new Set(['sidecar', 'embed']);
+
+function parseThumbnailOptions(
+  raw: unknown
+): { valid: true; value: ThumbnailOptions | null } | { valid: false; error: string } {
+  if (raw === null || raw === undefined) {
+    return { valid: true, value: null };
+  }
+  if (typeof raw !== 'object') {
+    return { valid: false, error: 'Invalid thumbnail options.' };
+  }
+  const obj = raw as { format?: unknown; mode?: unknown };
+  const format = typeof obj.format === 'string' ? obj.format.trim().toLowerCase() : 'jpg';
+  if (!ALLOWED_THUMBNAIL_FORMATS.has(format)) {
+    return { valid: false, error: 'Thumbnail format must be JPG or WEBP.' };
+  }
+  const mode = typeof obj.mode === 'string' ? obj.mode.trim().toLowerCase() : 'sidecar';
+  if (!ALLOWED_THUMBNAIL_MODES.has(mode)) {
+    return { valid: false, error: 'Thumbnail delivery mode must be sidecar or embed.' };
+  }
+  return {
+    valid: true,
+    value: {
+      format: format as 'jpg' | 'webp',
+      mode: mode as 'sidecar' | 'embed',
+    },
+  };
+}
+
+const MAX_TRIM_SECONDS = 86_400; // 24 hours max
+
+function parseAudioTrimOptions(
+  raw: unknown,
+  mediaType: 'video' | 'audio' | 'video-only'
+): { valid: true; value: AudioTrimOptions | null } | { valid: false; error: string } {
+  if (raw === null || raw === undefined) {
+    return { valid: true, value: null };
+  }
+  if (typeof raw !== 'object') {
+    return { valid: false, error: 'Invalid audio trim parameters.' };
+  }
+  if (mediaType !== 'audio') {
+    return { valid: false, error: 'Audio trimming is only available for Audio Only downloads.' };
+  }
+
+  const obj = raw as { startSeconds?: unknown; endSeconds?: unknown };
+  const rawStart = obj.startSeconds;
+  const rawEnd = obj.endSeconds;
+
+  const startNum = rawStart === null || rawStart === undefined ? 0 : rawStart;
+  if (typeof startNum !== 'number' || !Number.isFinite(startNum) || startNum < 0 || startNum > MAX_TRIM_SECONDS) {
+    return { valid: false, error: 'Start timestamp must be a valid time between 0:00 and 24:00:00.' };
+  }
+  const startSeconds = Math.round(startNum * 10) / 10;
+
+  let endSeconds: number | null = null;
+  if (rawEnd !== null && rawEnd !== undefined) {
+    if (typeof rawEnd !== 'number' || !Number.isFinite(rawEnd) || rawEnd <= 0 || rawEnd > MAX_TRIM_SECONDS) {
+      return { valid: false, error: 'End timestamp must be a valid time between 0:01 and 24:00:00.' };
+    }
+    endSeconds = Math.round(rawEnd * 10) / 10;
+    if (endSeconds <= startSeconds) {
+      return { valid: false, error: 'End timestamp must be later than start timestamp.' };
+    }
+    if (endSeconds - startSeconds < 1) {
+      return { valid: false, error: 'Trimmed audio clip must be at least 1 second long.' };
+    }
+  }
+
+  if (startSeconds === 0 && endSeconds === null) {
+    return { valid: true, value: null };
+  }
+
+  return {
+    valid: true,
+    value: { startSeconds, endSeconds },
+  };
+}
+
+const MIN_SCHEDULE_LEAD_MS = 10_000;
+const MAX_SCHEDULE_HORIZON_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+function parseScheduledFor(
+  raw: unknown
+): { valid: true; value: number | null } | { valid: false; error: string } {
+  if (raw === null || raw === undefined || raw === '') {
+    return { valid: true, value: null };
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return { valid: false, error: 'Scheduled time must be a valid timestamp.' };
+  }
+  const ts = Math.round(raw);
+  const now = Date.now();
+  if (ts < now + MIN_SCHEDULE_LEAD_MS) {
+    return { valid: false, error: 'Scheduled start time must be at least 10 seconds in the future.' };
+  }
+  if (ts > now + MAX_SCHEDULE_HORIZON_MS) {
+    return { valid: false, error: 'Downloads can be scheduled up to 7 days in advance.' };
+  }
+  return { valid: true, value: ts };
+}
+
+function formatSecondsForYtDlp(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.round(totalSeconds * 10) / 10);
+  const whole = Math.floor(clamped);
+  const tenths = Math.round((clamped - whole) * 10);
+  const hrs = Math.floor(whole / 3600);
+  const mins = Math.floor((whole % 3600) / 60);
+  const secs = whole % 60;
+  const base = `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  return tenths > 0 ? `${base}.${tenths}` : base;
+}
+
+function formatTrimFilenameSuffix(trim: AudioTrimOptions): string {
+  const fmt = (sec: number) => {
+    const whole = Math.floor(sec);
+    const hrs = Math.floor(whole / 3600);
+    const mins = Math.floor((whole % 3600) / 60);
+    const secs = whole % 60;
+    return hrs > 0
+      ? `${hrs}-${String(mins).padStart(2, '0')}-${String(secs).padStart(2, '0')}`
+      : `${String(mins).padStart(2, '0')}-${String(secs).padStart(2, '0')}`;
+  };
+  const startLabel = fmt(trim.startSeconds);
+  const endLabel = trim.endSeconds !== null ? fmt(trim.endSeconds) : 'end';
+  return ` [${startLabel} to ${endLabel}]`;
+}
+
+function convertImageBufferWithFfmpeg(input: Buffer, targetFormat: 'jpg' | 'webp'): Promise<Buffer | null> {
+  const ffmpegPath = detectFfmpegPath();
+  if (!ffmpegPath) return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    const args =
+      targetFormat === 'webp'
+        ? ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-vframes', '1', '-quality', '92', '-f', 'webp', 'pipe:1']
+        : ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-vframes', '1', '-q:v', '2', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'];
+
+    const child = spawn(ffmpegPath, args, {
+      shell: false,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill('SIGTERM');
+        resolve(null);
+      }
+    }, 10_000);
+
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    child.on('error', () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(null);
+      }
+    });
+    child.on('close', (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        const out = Buffer.concat(chunks);
+        resolve(code === 0 && out.byteLength > 0 ? out : null);
+      }
+    });
+
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+  });
+}
+
+async function fetchHighResThumbnailBuffer(
+  videoId: string,
+  format: 'jpg' | 'webp'
+): Promise<{ buffer: Buffer; contentType: string; ext: 'jpg' | 'webp' } | null> {
+  if (!VIDEO_ID_RE.test(videoId)) return null;
+
+  const primaryCandidates =
+    format === 'webp'
+      ? [
+          `https://i.ytimg.com/vi_webp/${videoId}/maxresdefault.webp`,
+          `https://i.ytimg.com/vi_webp/${videoId}/sddefault.webp`,
+          `https://i.ytimg.com/vi_webp/${videoId}/hqdefault.webp`,
+        ]
+      : [
+          `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`,
+          `https://i.ytimg.com/vi/${videoId}/sddefault.jpg`,
+          `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+        ];
+
+  const tryFetch = async (url: string): Promise<{ buffer: Buffer; contentType: string } | null> => {
+    try {
+      const res = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(8_000) });
+      if (!res.ok) return null;
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.startsWith('image/')) return null;
+      const buffer = Buffer.from(await res.arrayBuffer());
+      // Skip YouTube's tiny 120x90 gray placeholder (~1KB)
+      if (buffer.byteLength < 2048 || buffer.byteLength > 10 * 1024 * 1024) return null;
+      return { buffer, contentType };
+    } catch {
+      return null;
+    }
+  };
+
+  for (const url of primaryCandidates) {
+    const result = await tryFetch(url);
+    if (result) {
+      return {
+        buffer: result.buffer,
+        contentType: format === 'webp' ? 'image/webp' : 'image/jpeg',
+        ext: format,
+      };
+    }
+  }
+
+  // Fallback to alternate YouTube format and convert cleanly with FFmpeg
+  const fallbackCandidates =
+    format === 'webp'
+      ? [
+          `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`,
+          `https://i.ytimg.com/vi/${videoId}/sddefault.jpg`,
+          `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+        ]
+      : [
+          `https://i.ytimg.com/vi_webp/${videoId}/maxresdefault.webp`,
+          `https://i.ytimg.com/vi_webp/${videoId}/hqdefault.webp`,
+        ];
+
+  for (const url of fallbackCandidates) {
+    const result = await tryFetch(url);
+    if (result) {
+      const converted = await convertImageBufferWithFfmpeg(result.buffer, format);
+      if (converted) {
+        return {
+          buffer: converted,
+          contentType: format === 'webp' ? 'image/webp' : 'image/jpeg',
+          ext: format,
+        };
+      }
+      return {
+        buffer: result.buffer,
+        contentType: result.contentType,
+        ext: result.contentType.includes('webp') ? 'webp' : 'jpg',
+      };
+    }
+  }
+
+  return null;
+}
+
 function buildYtDlpDownloadArgs(opts: {
   videoId: string;
   outputTemplate: string;
   mediaType: 'video' | 'audio' | 'video-only';
   resolution: string;
   container: string;
+  audioBitrateKbps?: number | null;
   formatId?: string | null;
   rateLimitKbps?: number | null;
   subtitles?: SubtitleOptions | null;
+  thumbnailOption?: ThumbnailOptions | null;
+  audioTrim?: AudioTrimOptions | null;
 }): string[] {
   const args: string[] = [
     '--no-playlist',
@@ -1354,9 +1704,30 @@ function buildYtDlpDownloadArgs(opts: {
     }
   }
 
+  const thumb = opts.thumbnailOption;
+  if (thumb) {
+    args.push('--write-thumbnail', '--convert-thumbnails', thumb.format);
+    if (
+      thumb.mode === 'embed' &&
+      (!hasSubtitles || subs?.mode !== 'subtitles-only') &&
+      opts.container !== 'webm'
+    ) {
+      args.push('--embed-thumbnail');
+    }
+  }
+
   if (!hasSubtitles || subs?.mode !== 'subtitles-only') {
     if (opts.mediaType === 'audio') {
-      args.push('-f', 'bestaudio/best', '-x', '--audio-format', opts.container, '--audio-quality', '0');
+      if (opts.audioTrim) {
+        const startStr = formatSecondsForYtDlp(opts.audioTrim.startSeconds);
+        const endStr = opts.audioTrim.endSeconds !== null ? formatSecondsForYtDlp(opts.audioTrim.endSeconds) : 'inf';
+        args.push('--download-sections', `*${startStr}-${endStr}`);
+      }
+      const audioQualityArg =
+        typeof opts.audioBitrateKbps === 'number' && ALLOWED_AUDIO_BITRATES.has(opts.audioBitrateKbps)
+          ? `${opts.audioBitrateKbps}K`
+          : '0';
+      args.push('-f', 'bestaudio/best', '-x', '--audio-format', opts.container, '--audio-quality', audioQualityArg);
     } else if (opts.mediaType === 'video-only') {
       const selector =
         opts.formatId && FORMAT_ID_RE.test(opts.formatId)
@@ -1388,6 +1759,21 @@ function buildYtDlpDownloadArgs(opts: {
   return args;
 }
 
+function parseSpeedToBytesPerSec(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^~/, '');
+  const match = cleaned.match(/^(\d+(?:\.\d+)?)\s*(B|K|KiB|KB|M|MiB|MB|G|GiB|GB)\/s$/i);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value < 0) return null;
+  const unit = match[2].toLowerCase();
+  if (unit === 'b') return Math.round(value);
+  if (unit === 'k' || unit === 'kb' || unit === 'kib') return Math.round(value * 1024);
+  if (unit === 'm' || unit === 'mb' || unit === 'mib') return Math.round(value * 1024 * 1024);
+  if (unit === 'g' || unit === 'gb' || unit === 'gib') return Math.round(value * 1024 * 1024 * 1024);
+  return null;
+}
+
 function parseProgressLine(line: string): { percent?: number; speed?: string; eta?: string; merging?: boolean } | null {
   if (
     line.includes('[Merger]') ||
@@ -1410,6 +1796,7 @@ function parseProgressLine(line: string): { percent?: number; speed?: string; et
 async function listOutputFilesInDir(dir: string): Promise<{
   mediaFile: { filePath: string; fileName: string; fileSize: number } | null;
   subtitleFiles: Array<{ filePath: string; fileName: string; fileSize: number }>;
+  thumbnailFiles: Array<{ filePath: string; fileName: string; fileSize: number }>;
 }> {
   const entries = await fsp.readdir(dir);
   const validFiles = entries.filter(
@@ -1418,6 +1805,7 @@ async function listOutputFilesInDir(dir: string): Promise<{
 
   let mediaFile: { filePath: string; fileName: string; fileSize: number } | null = null;
   const subtitleFiles: Array<{ filePath: string; fileName: string; fileSize: number }> = [];
+  const thumbnailFiles: Array<{ filePath: string; fileName: string; fileSize: number }> = [];
 
   for (const name of validFiles) {
     const full = ensureContainedPath(path.join(dir, name), JOBS_DIR);
@@ -1427,6 +1815,8 @@ async function listOutputFilesInDir(dir: string): Promise<{
     const ext = path.extname(name).toLowerCase();
     if (ext === '.srt' || ext === '.vtt') {
       subtitleFiles.push({ filePath: full, fileName: name, fileSize: stat.size });
+    } else if (ext === '.jpg' || ext === '.jpeg' || ext === '.webp' || ext === '.png') {
+      thumbnailFiles.push({ filePath: full, fileName: name, fileSize: stat.size });
     } else if (ext !== '.zip') {
       if (!mediaFile || stat.size > mediaFile.fileSize) {
         mediaFile = { filePath: full, fileName: name, fileSize: stat.size };
@@ -1435,7 +1825,8 @@ async function listOutputFilesInDir(dir: string): Promise<{
   }
 
   subtitleFiles.sort((a, b) => a.fileName.localeCompare(b.fileName));
-  return { mediaFile, subtitleFiles };
+  thumbnailFiles.sort((a, b) => a.fileName.localeCompare(b.fileName));
+  return { mediaFile, subtitleFiles, thumbnailFiles };
 }
 
 async function createZipArchive(
@@ -1478,11 +1869,16 @@ function serializeJob(job: JobRecord) {
     resolution: job.resolution,
     mediaType: job.mediaType,
     container: job.container,
+    audioBitrateKbps: job.audioBitrateKbps,
     rateLimitKbps: job.rateLimitKbps,
     subtitles: job.subtitles,
+    thumbnailOption: job.thumbnailOption,
+    audioTrim: job.audioTrim,
     status: job.status,
+    scheduledFor: job.scheduledFor,
     progress: job.progress,
     speed: job.speed,
+    speedBytesPerSec: job.speedBytesPerSec,
     eta: job.eta,
     phaseText: job.phaseText,
     fileName: job.fileName,
@@ -1509,7 +1905,8 @@ async function runSingleDownloadJob(job: JobRecord, formatId?: string | null): P
   }
 
   await fsp.mkdir(job.jobDir, { recursive: true, mode: 0o700 });
-  const safeBase = sanitizeFilename(job.title, job.videoId || 'video');
+  const trimSuffix = job.audioTrim ? formatTrimFilenameSuffix(job.audioTrim) : '';
+  const safeBase = sanitizeFilename(`${job.title}${trimSuffix}`, job.videoId || 'video');
   const outputTemplate = path.join(job.jobDir, `${safeBase}.%(ext)s`);
 
   const args = buildYtDlpDownloadArgs({
@@ -1518,16 +1915,21 @@ async function runSingleDownloadJob(job: JobRecord, formatId?: string | null): P
     mediaType: job.mediaType,
     resolution: job.resolution,
     container: job.container,
+    audioBitrateKbps: job.audioBitrateKbps,
     formatId,
     rateLimitKbps: job.rateLimitKbps,
     subtitles: job.subtitles,
+    thumbnailOption: job.thumbnailOption,
+    audioTrim: job.audioTrim,
   });
 
   job.status = 'downloading';
   job.phaseText =
     job.subtitles?.mode === 'subtitles-only'
       ? `Fetching ${job.subtitles.format.toUpperCase()} subtitle tracks`
-      : 'Connecting to YouTube streams';
+      : job.audioTrim
+        ? 'Extracting trimmed audio segment'
+        : 'Connecting to YouTube streams';
   job.updatedAt = Date.now();
 
   let stderrBuf = '';
@@ -1541,7 +1943,7 @@ async function runSingleDownloadJob(job: JobRecord, formatId?: string | null): P
     job.process = child;
 
     const handleChunk = (text: string) => {
-      for (const rawLine of text.split(/\r?\n/)) {
+      for (const rawLine of text.split(/\r?\n|\r/)) {
         const line = rawLine.trim();
         if (!line) continue;
         const parsed = parseProgressLine(line);
@@ -1551,12 +1953,16 @@ async function runSingleDownloadJob(job: JobRecord, formatId?: string | null): P
           job.progress = Math.max(job.progress, 94);
           job.phaseText = job.mediaType === 'audio' ? 'Converting audio with FFmpeg' : 'Merging video & audio with FFmpeg';
           job.speed = null;
+          job.speedBytesPerSec = null;
           job.eta = null;
         } else if (typeof parsed.percent === 'number') {
           job.status = 'downloading';
           job.progress = Math.min(93, Math.round(parsed.percent * 0.93));
           job.phaseText = `Downloading ${Math.round(parsed.percent)}%`;
-          if (parsed.speed) job.speed = parsed.speed;
+          if (parsed.speed) {
+            job.speed = parsed.speed;
+            job.speedBytesPerSec = parseSpeedToBytesPerSec(parsed.speed);
+          }
           if (parsed.eta) job.eta = parsed.eta;
         }
         job.updatedAt = Date.now();
@@ -1577,6 +1983,9 @@ async function runSingleDownloadJob(job: JobRecord, formatId?: string | null): P
         job.errorCode = 'FAILED';
         job.errorMessage = err.message;
         job.phaseText = 'Download failed';
+        job.speed = null;
+        job.speedBytesPerSec = null;
+        job.eta = null;
         job.updatedAt = Date.now();
       }
       resolve();
@@ -1591,33 +2000,48 @@ async function runSingleDownloadJob(job: JobRecord, formatId?: string | null): P
 
       if (code === 0) {
         try {
-          const { mediaFile, subtitleFiles } = await listOutputFilesInDir(job.jobDir);
+          const { mediaFile, subtitleFiles, thumbnailFiles } = await listOutputFilesInDir(job.jobDir);
           const subMode = job.subtitles?.mode ?? null;
+          const thumbOpt = job.thumbnailOption;
+
+          if (thumbOpt?.mode === 'sidecar' && thumbnailFiles.length === 0 && job.videoId) {
+            const fetched = await fetchHighResThumbnailBuffer(job.videoId, thumbOpt.format);
+            if (fetched) {
+              const thumbName = `${safeBase}.${fetched.ext}`;
+              const thumbPath = ensureContainedPath(path.join(job.jobDir, thumbName), JOBS_DIR);
+              await fsp.writeFile(thumbPath, fetched.buffer);
+              thumbnailFiles.push({ filePath: thumbPath, fileName: thumbName, fileSize: fetched.buffer.byteLength });
+            }
+          }
+
+          const sidecarThumbs = thumbOpt?.mode === 'sidecar' ? thumbnailFiles : [];
 
           if (subMode === 'subtitles-only') {
-            if (subtitleFiles.length === 1) {
-              const singleSub = subtitleFiles[0];
-              job.filePath = singleSub.filePath;
-              job.fileSize = singleSub.fileSize;
-              job.fileName = singleSub.fileName;
+            const extras = [...subtitleFiles, ...sidecarThumbs];
+            if (extras.length === 1) {
+              const single = extras[0];
+              job.filePath = single.filePath;
+              job.fileSize = single.fileSize;
+              job.fileName = single.fileName;
               job.status = 'ready';
               job.progress = 100;
               job.speed = null;
+              job.speedBytesPerSec = null;
               job.eta = null;
-              job.phaseText = `Ready to save (${job.subtitles?.format.toUpperCase()})`;
+              job.phaseText = `Ready to save (${path.extname(single.fileName).replace('.', '').toUpperCase()})`;
               job.updatedAt = Date.now();
               resolve();
               return;
             }
-            if (subtitleFiles.length > 1) {
+            if (extras.length > 1) {
               job.status = 'packaging';
               job.progress = 96;
-              job.phaseText = `Packaging ${subtitleFiles.length} subtitle tracks into ZIP`;
+              job.phaseText = `Packaging ${extras.length} files into ZIP`;
               job.updatedAt = Date.now();
               const zipPath = ensureContainedPath(path.join(job.jobDir, `${safeBase}-subtitles.zip`), JOBS_DIR);
               const zipSize = await createZipArchive(
                 zipPath,
-                subtitleFiles.map((s) => ({ path: s.filePath, name: s.fileName }))
+                extras.map((f) => ({ path: f.filePath, name: f.fileName }))
               );
               job.filePath = zipPath;
               job.fileSize = zipSize;
@@ -1625,8 +2049,9 @@ async function runSingleDownloadJob(job: JobRecord, formatId?: string | null): P
               job.status = 'ready';
               job.progress = 100;
               job.speed = null;
+              job.speedBytesPerSec = null;
               job.eta = null;
-              job.phaseText = `Ready (${subtitleFiles.length} subtitle tracks)`;
+              job.phaseText = `Ready (${extras.length} files)`;
               job.updatedAt = Date.now();
               resolve();
               return;
@@ -1635,21 +2060,25 @@ async function runSingleDownloadJob(job: JobRecord, formatId?: string | null): P
             job.errorCode = 'UNAVAILABLE';
             job.errorMessage = 'No matching subtitle tracks were available for the selected languages on this video.';
             job.phaseText = 'No subtitles found';
+            job.speed = null;
+            job.speedBytesPerSec = null;
             job.updatedAt = Date.now();
             resolve();
             return;
           }
 
           if (mediaFile) {
-            if (subMode === 'with-media' && subtitleFiles.length > 0) {
+            const sidecarSubs = subMode === 'with-media' ? subtitleFiles : [];
+            const sidecars = [...sidecarSubs, ...sidecarThumbs];
+            if (sidecars.length > 0) {
               job.status = 'packaging';
               job.progress = 96;
-              job.phaseText = `Bundling media + ${subtitleFiles.length} subtitle file${subtitleFiles.length === 1 ? '' : 's'}`;
+              job.phaseText = `Bundling media + ${sidecars.length} extra file${sidecars.length === 1 ? '' : 's'}`;
               job.updatedAt = Date.now();
               const zipPath = ensureContainedPath(path.join(job.jobDir, `${safeBase}.zip`), JOBS_DIR);
               const zipSize = await createZipArchive(zipPath, [
                 { path: mediaFile.filePath, name: mediaFile.fileName },
-                ...subtitleFiles.map((s) => ({ path: s.filePath, name: s.fileName })),
+                ...sidecars.map((f) => ({ path: f.filePath, name: f.fileName })),
               ]);
               job.filePath = zipPath;
               job.fileSize = zipSize;
@@ -1657,8 +2086,12 @@ async function runSingleDownloadJob(job: JobRecord, formatId?: string | null): P
               job.status = 'ready';
               job.progress = 100;
               job.speed = null;
+              job.speedBytesPerSec = null;
               job.eta = null;
-              job.phaseText = `Ready (media + ${subtitleFiles.length} subtitle${subtitleFiles.length === 1 ? '' : 's'})`;
+              const parts: string[] = ['media'];
+              if (sidecarSubs.length > 0) parts.push(`${sidecarSubs.length} subtitle${sidecarSubs.length === 1 ? '' : 's'}`);
+              if (sidecarThumbs.length > 0) parts.push('thumbnail');
+              job.phaseText = `Ready (${parts.join(' + ')})`;
               job.updatedAt = Date.now();
               resolve();
               return;
@@ -1671,10 +2104,14 @@ async function runSingleDownloadJob(job: JobRecord, formatId?: string | null): P
             job.status = 'ready';
             job.progress = 100;
             job.speed = null;
+            job.speedBytesPerSec = null;
             job.eta = null;
+            const embeddedNotes: string[] = [];
+            if (subMode === 'embed') embeddedNotes.push('subtitles');
+            if (thumbOpt?.mode === 'embed') embeddedNotes.push('cover art');
             job.phaseText =
-              subMode === 'embed'
-                ? 'Ready to save (subtitles embedded)'
+              embeddedNotes.length > 0
+                ? `Ready to save (${embeddedNotes.join(' & ')} embedded)`
                 : subMode === 'with-media'
                   ? 'Ready to save (no matching subtitles found)'
                   : 'Ready to save';
@@ -1706,6 +2143,103 @@ async function runSingleDownloadJob(job: JobRecord, formatId?: string | null): P
       resolve();
     });
   });
+}
+
+function drainSingleJobQueue(): void {
+  while (runningSingleJobs < MAX_ACTIVE_JOBS && pendingSingleJobs.length > 0) {
+    const next = pendingSingleJobs.shift();
+    if (!next) break;
+    if (next.job.status === 'cancelled' || !jobs.has(next.job.id)) {
+      continue;
+    }
+    runningSingleJobs++;
+    runSingleDownloadJob(next.job, next.formatId)
+      .catch(() => {})
+      .finally(() => {
+        runningSingleJobs = Math.max(0, runningSingleJobs - 1);
+        drainSingleJobQueue();
+      });
+  }
+}
+
+function enqueueSingleDownloadJob(job: JobRecord, formatId?: string | null): void {
+  pendingSingleJobs.push({ job, formatId });
+  drainSingleJobQueue();
+}
+
+function clearJobScheduleTimer(job: JobRecord): void {
+  if (job.scheduleTimer) {
+    clearTimeout(job.scheduleTimer);
+    job.scheduleTimer = null;
+  }
+}
+
+function triggerScheduledJob(job: JobRecord): boolean {
+  if (job.status !== 'scheduled' || !jobs.has(job.id)) {
+    return false;
+  }
+  clearJobScheduleTimer(job);
+  job.scheduledFor = null;
+  job.status = 'queued';
+  job.updatedAt = Date.now();
+
+  if (job.kind === 'zip') {
+    const items = job.pendingZipItems ?? [];
+    job.pendingZipItems = undefined;
+    job.phaseText = `Queued ${items.length} videos for ZIP`;
+    runPlaylistZipJob(job, items).catch(() => {});
+  } else {
+    const formatId = job.pendingFormatId ?? null;
+    job.pendingFormatId = undefined;
+    job.phaseText = 'Queued';
+    enqueueSingleDownloadJob(job, formatId);
+  }
+  return true;
+}
+
+function scheduleJobExecution(job: JobRecord, scheduledFor: number): void {
+  clearJobScheduleTimer(job);
+  job.status = 'scheduled';
+  job.scheduledFor = scheduledFor;
+  job.phaseText = 'Scheduled for off-peak run';
+  job.updatedAt = Date.now();
+
+  const delayMs = Math.max(0, scheduledFor - Date.now());
+  const timer = setTimeout(() => {
+    job.scheduleTimer = null;
+    triggerScheduledJob(job);
+  }, delayMs);
+  timer.unref();
+  job.scheduleTimer = timer;
+}
+
+function dispatchDueScheduledJobs(): void {
+  const now = Date.now();
+  for (const job of jobs.values()) {
+    if (job.status === 'scheduled' && job.scheduledFor !== null && job.scheduledFor <= now) {
+      triggerScheduledJob(job);
+    }
+  }
+}
+
+async function resolveVideoTitleFast(videoId: string): Promise<string> {
+  if (!VIDEO_ID_RE.test(videoId)) return `YouTube Video (${videoId})`;
+  const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  try {
+    const res = await fetch(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`,
+      { redirect: 'manual', signal: AbortSignal.timeout(4_000) }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as { title?: unknown };
+      if (typeof data.title === 'string' && data.title.trim()) {
+        return data.title.trim().slice(0, 180);
+      }
+    }
+  } catch {
+    // fallback to ID label
+  }
+  return `YouTube Video (${videoId})`;
 }
 
 async function runPlaylistZipJob(
@@ -1748,8 +2282,10 @@ async function runPlaylistZipJob(
       mediaType: job.mediaType,
       resolution: job.resolution,
       container: job.container,
+      audioBitrateKbps: job.audioBitrateKbps,
       rateLimitKbps: job.rateLimitKbps,
       subtitles: job.subtitles,
+      thumbnailOption: job.thumbnailOption,
     });
 
     let stderrBuf = '';
@@ -1763,12 +2299,20 @@ async function runPlaylistZipJob(
 
       const onData = (chunk: Buffer) => {
         const text = chunk.toString('utf8');
-        for (const rawLine of text.split(/\r?\n/)) {
+        for (const rawLine of text.split(/\r?\n|\r/)) {
           const parsed = parseProgressLine(rawLine.trim());
-          if (parsed && typeof parsed.percent === 'number') {
+          if (!parsed) continue;
+          if (parsed.merging) {
+            job.speed = null;
+            job.speedBytesPerSec = null;
+            job.updatedAt = Date.now();
+          } else if (typeof parsed.percent === 'number') {
             const overall = ((i + parsed.percent / 100) / items.length) * 90;
             job.progress = Math.min(90, Math.round(overall));
-            if (parsed.speed) job.speed = parsed.speed;
+            if (parsed.speed) {
+              job.speed = parsed.speed;
+              job.speedBytesPerSec = parseSpeedToBytesPerSec(parsed.speed);
+            }
             job.updatedAt = Date.now();
           }
         }
@@ -1790,12 +2334,27 @@ async function runPlaylistZipJob(
     if ((job.status as string) === 'cancelled') return;
 
     if (exitCode === 0) {
-      const { mediaFile, subtitleFiles } = await listOutputFilesInDir(itemDir);
+      const { mediaFile, subtitleFiles, thumbnailFiles } = await listOutputFilesInDir(itemDir);
       if (mediaFile) {
         downloadedFiles.push({ path: mediaFile.filePath, name: mediaFile.fileName });
       }
       for (const sub of subtitleFiles) {
         downloadedFiles.push({ path: sub.filePath, name: sub.fileName });
+      }
+      if (job.thumbnailOption?.mode === 'sidecar') {
+        if (thumbnailFiles.length > 0) {
+          for (const tf of thumbnailFiles) {
+            downloadedFiles.push({ path: tf.filePath, name: tf.fileName });
+          }
+        } else {
+          const fetched = await fetchHighResThumbnailBuffer(item.videoId, job.thumbnailOption.format);
+          if (fetched) {
+            const thumbName = `${safeTitle}.${fetched.ext}`;
+            const thumbPath = ensureContainedPath(path.join(itemDir, thumbName), JOBS_DIR);
+            await fsp.writeFile(thumbPath, fetched.buffer);
+            downloadedFiles.push({ path: thumbPath, name: thumbName });
+          }
+        }
       }
     } else if (isBotCheckError(stderrBuf)) {
       botCheckHit = true;
@@ -1820,6 +2379,7 @@ async function runPlaylistZipJob(
   job.progress = 95;
   job.phaseText = `Packaging ${downloadedFiles.length} file${downloadedFiles.length === 1 ? '' : 's'} into ZIP`;
   job.speed = null;
+  job.speedBytesPerSec = null;
   job.eta = null;
   job.updatedAt = Date.now();
 
@@ -1870,13 +2430,17 @@ async function startServer(): Promise<void> {
     cleanupExpiredJobs().catch(() => {});
   }, 5 * 60 * 1000).unref();
 
+  setInterval(() => {
+    dispatchDueScheduledJobs();
+  }, 15_000).unref();
+
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '512kb' }));
 
   // 1. Server capabilities
   app.get('/api/capabilities', async (_req: Request, res: Response) => {
-    const ytDlpBin = await ensureYtDlpBinary();
+    const [ytDlpBin, diskSpace] = await Promise.all([ensureYtDlpBinary(), getDiskSpaceInfo()]);
     const ytDlpVersion = ytDlpBin ? await getYtDlpVersion(ytDlpBin) : 'unavailable';
     const ffmpegPath = detectFfmpegPath();
     const cookieInfo = getActiveCookieInfo();
@@ -1888,6 +2452,7 @@ async function startServer(): Promise<void> {
       cookiesConfigured: Boolean(cookieInfo.path),
       cookieSource: cookieInfo.source,
       cookieLineCount: cookieInfo.lineCount,
+      diskSpace,
     });
   });
 
@@ -1979,6 +2544,41 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // 3b. Direct high-resolution video thumbnail download (.jpg / .webp)
+  app.get('/api/videos/:videoId/thumbnail', async (req: Request, res: Response) => {
+    const videoId = typeof req.params.videoId === 'string' ? req.params.videoId.trim() : '';
+    const formatRaw = typeof req.query.format === 'string' ? req.query.format.trim().toLowerCase() : 'jpg';
+    const titleRaw = typeof req.query.title === 'string' ? req.query.title.trim() : '';
+
+    if (!VIDEO_ID_RE.test(videoId)) {
+      res.status(400).json({ error: 'Invalid YouTube video ID.' });
+      return;
+    }
+    if (!ALLOWED_THUMBNAIL_FORMATS.has(formatRaw)) {
+      res.status(400).json({ error: 'Thumbnail format must be jpg or webp.' });
+      return;
+    }
+
+    const fetched = await fetchHighResThumbnailBuffer(videoId, formatRaw as 'jpg' | 'webp');
+    if (!fetched) {
+      res.status(404).json({ error: 'Could not retrieve thumbnail for this video.' });
+      return;
+    }
+
+    const baseName = sanitizeFilename(titleRaw || `youtube-thumbnail-${videoId}`, `thumbnail-${videoId}`);
+    const fileName = `${baseName}.${fetched.ext}`;
+    const asciiFallback = fileName.replace(/[^\x20-\x7E]/g, '_');
+    const encodedUtf8 = encodeURIComponent(fileName);
+
+    res.setHeader('Content-Type', fetched.contentType);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`
+    );
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+    res.send(fetched.buffer);
+  });
+
   // 4. Inspect YouTube video or playlist
   app.post('/api/inspect', async (req: Request, res: Response) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
@@ -2035,10 +2635,17 @@ async function startServer(): Promise<void> {
     const title = typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.trim().slice(0, 180) : `YouTube Video (${videoId})`;
     const thumbnail = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
     const parsedLimit = parseRateLimitKbps(req.body?.rateLimitKbps);
+    const parsedBitrate = parseAudioBitrateKbps(req.body?.audioBitrateKbps);
     const parsedSubs = parseSubtitleOptions(
       req.body?.subtitles,
       ALLOWED_MEDIA_TYPES.has(mediaType) ? (mediaType as 'video' | 'audio' | 'video-only') : 'video'
     );
+    const parsedThumb = parseThumbnailOptions(req.body?.thumbnailOption);
+    const parsedTrim = parseAudioTrimOptions(
+      req.body?.audioTrim,
+      ALLOWED_MEDIA_TYPES.has(mediaType) ? (mediaType as 'video' | 'audio' | 'video-only') : 'video'
+    );
+    const parsedSchedule = parseScheduledFor(req.body?.scheduledFor);
 
     if (!VIDEO_ID_RE.test(videoId)) {
       res.status(400).json({ error: 'Invalid YouTube video ID.' });
@@ -2064,22 +2671,46 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Speed limit must be between 64 KB/s and 200 MB/s (or unlimited).' });
       return;
     }
+    if (!parsedBitrate.valid) {
+      res.status(400).json({ error: 'Audio bitrate must be 64, 96, 128, 192, 256, or 320 kbps.' });
+      return;
+    }
     if (!parsedSubs.valid) {
       res.status(400).json({ error: parsedSubs.error });
       return;
     }
+    if (!parsedThumb.valid) {
+      res.status(400).json({ error: parsedThumb.error });
+      return;
+    }
+    if (!parsedTrim.valid) {
+      res.status(400).json({ error: parsedTrim.error });
+      return;
+    }
+    if (!parsedSchedule.valid) {
+      res.status(400).json({ error: parsedSchedule.error });
+      return;
+    }
 
-    const activeCount = Array.from(jobs.values()).filter(
-      (j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'merging' || j.status === 'packaging'
+    const queuedOrActiveCount = Array.from(jobs.values()).filter(
+      (j) =>
+        j.status === 'scheduled' ||
+        j.status === 'queued' ||
+        j.status === 'downloading' ||
+        j.status === 'merging' ||
+        j.status === 'packaging'
     ).length;
-    if (activeCount >= MAX_ACTIVE_JOBS) {
-      res.status(429).json({ error: `Up to ${MAX_ACTIVE_JOBS} concurrent downloads are allowed. Wait for one to finish.` });
+    if (queuedOrActiveCount >= MAX_QUEUED_JOBS) {
+      res.status(429).json({
+        error: `Up to ${MAX_QUEUED_JOBS} scheduled, queued, and active downloads are allowed at once. Wait for some to finish.`,
+      });
       return;
     }
 
     const jobId = crypto.randomUUID();
     const jobDir = ensureContainedPath(path.join(JOBS_DIR, jobId), JOBS_DIR);
     const now = Date.now();
+    const scheduledFor = parsedSchedule.value;
 
     const job: JobRecord = {
       id: jobId,
@@ -2090,13 +2721,19 @@ async function startServer(): Promise<void> {
       resolution,
       mediaType: mediaType as 'video' | 'audio' | 'video-only',
       container,
+      audioBitrateKbps: mediaType === 'audio' ? parsedBitrate.value : null,
       rateLimitKbps: parsedLimit.value,
       subtitles: parsedSubs.value,
-      status: 'queued',
+      thumbnailOption: parsedThumb.value,
+      audioTrim: parsedTrim.value,
+      status: scheduledFor !== null ? 'scheduled' : 'queued',
+      scheduledFor,
+      pendingFormatId: scheduledFor !== null ? formatId : undefined,
       progress: 0,
       speed: null,
+      speedBytesPerSec: null,
       eta: null,
-      phaseText: 'Queued',
+      phaseText: scheduledFor !== null ? 'Scheduled for off-peak run' : 'Queued',
       filePath: null,
       fileName: null,
       fileSize: null,
@@ -2108,9 +2745,186 @@ async function startServer(): Promise<void> {
     };
 
     jobs.set(jobId, job);
-    runSingleDownloadJob(job, formatId).catch(() => {});
+    if (scheduledFor !== null) {
+      scheduleJobExecution(job, scheduledFor);
+    } else {
+      enqueueSingleDownloadJob(job, formatId);
+    }
 
     res.status(202).json(serializeJob(job));
+  });
+
+  // 5b. Bulk URL import — parse and queue multiple YouTube videos with shared preset settings
+  app.post('/api/jobs/bulk', async (req: Request, res: Response) => {
+    const rawUrls = Array.isArray(req.body?.urls) ? req.body.urls : [];
+    const resolution = typeof req.body?.resolution === 'string' ? req.body.resolution.trim() : '1080';
+    const mediaType = typeof req.body?.mediaType === 'string' ? req.body.mediaType.trim() : 'video';
+    const container =
+      typeof req.body?.container === 'string'
+        ? req.body.container.trim().toLowerCase()
+        : mediaType === 'audio'
+          ? 'mp3'
+          : 'mp4';
+
+    const parsedLimit = parseRateLimitKbps(req.body?.rateLimitKbps);
+    const parsedBitrate = parseAudioBitrateKbps(req.body?.audioBitrateKbps);
+    const parsedSubs = parseSubtitleOptions(
+      req.body?.subtitles,
+      ALLOWED_MEDIA_TYPES.has(mediaType) ? (mediaType as 'video' | 'audio' | 'video-only') : 'video'
+    );
+    const parsedThumb = parseThumbnailOptions(req.body?.thumbnailOption);
+    const parsedSchedule = parseScheduledFor(req.body?.scheduledFor);
+
+    if (rawUrls.length === 0) {
+      res.status(400).json({ error: 'Provide at least one YouTube video URL.' });
+      return;
+    }
+    if (rawUrls.length > MAX_BULK_ITEMS * 2) {
+      res.status(400).json({ error: `Submit at most ${MAX_BULK_ITEMS} unique YouTube video URLs per import.` });
+      return;
+    }
+    if (!ALLOWED_RESOLUTIONS.has(resolution)) {
+      res.status(400).json({ error: 'Unsupported resolution option.' });
+      return;
+    }
+    if (!ALLOWED_MEDIA_TYPES.has(mediaType)) {
+      res.status(400).json({ error: 'Unsupported media mode.' });
+      return;
+    }
+    if (mediaType === 'audio' ? !ALLOWED_AUDIO_CONTAINERS.has(container) : !ALLOWED_VIDEO_CONTAINERS.has(container)) {
+      res.status(400).json({ error: 'Unsupported container format for this media type.' });
+      return;
+    }
+    if (!parsedLimit.valid) {
+      res.status(400).json({ error: 'Speed limit must be between 64 KB/s and 200 MB/s (or unlimited).' });
+      return;
+    }
+    if (!parsedBitrate.valid) {
+      res.status(400).json({ error: 'Audio bitrate must be 64, 96, 128, 192, 256, or 320 kbps.' });
+      return;
+    }
+    if (!parsedSubs.valid) {
+      res.status(400).json({ error: parsedSubs.error });
+      return;
+    }
+    if (!parsedThumb.valid) {
+      res.status(400).json({ error: parsedThumb.error });
+      return;
+    }
+    if (!parsedSchedule.valid) {
+      res.status(400).json({ error: parsedSchedule.error });
+      return;
+    }
+
+    const uniqueVideoIds: string[] = [];
+    const seenIds = new Set<string>();
+    let invalidCount = 0;
+    let duplicateCount = 0;
+
+    for (const item of rawUrls) {
+      if (typeof item !== 'string') {
+        invalidCount++;
+        continue;
+      }
+      const parsed = parseYouTubeUrl(item);
+      if (!parsed || !parsed.videoId) {
+        invalidCount++;
+        continue;
+      }
+      if (seenIds.has(parsed.videoId)) {
+        duplicateCount++;
+        continue;
+      }
+      if (uniqueVideoIds.length >= MAX_BULK_ITEMS) {
+        break;
+      }
+      seenIds.add(parsed.videoId);
+      uniqueVideoIds.push(parsed.videoId);
+    }
+
+    if (uniqueVideoIds.length === 0) {
+      res.status(400).json({
+        error: 'No valid YouTube video URLs were found. Paste individual video or Shorts links (not playlist-only URLs).',
+      });
+      return;
+    }
+
+    const queuedOrActiveCount = Array.from(jobs.values()).filter(
+      (j) =>
+        j.status === 'scheduled' ||
+        j.status === 'queued' ||
+        j.status === 'downloading' ||
+        j.status === 'merging' ||
+        j.status === 'packaging'
+    ).length;
+    const availableSlots = Math.max(0, MAX_QUEUED_JOBS - queuedOrActiveCount);
+    if (availableSlots === 0) {
+      res.status(429).json({
+        error: `Download queue is full (max ${MAX_QUEUED_JOBS} scheduled/queued/active jobs). Wait for some jobs to finish.`,
+      });
+      return;
+    }
+
+    const targetIds = uniqueVideoIds.slice(0, availableSlots);
+    const titles = await Promise.all(targetIds.map((vid) => resolveVideoTitleFast(vid)));
+
+    const createdJobs: JobRecord[] = [];
+    const baseTime = Date.now();
+    const scheduledFor = parsedSchedule.value;
+
+    targetIds.forEach((videoId, idx) => {
+      const jobId = crypto.randomUUID();
+      const jobDir = ensureContainedPath(path.join(JOBS_DIR, jobId), JOBS_DIR);
+      const createdAt = baseTime + idx;
+
+      const job: JobRecord = {
+        id: jobId,
+        kind: 'single',
+        videoId,
+        title: titles[idx] || `YouTube Video (${videoId})`,
+        thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+        resolution,
+        mediaType: mediaType as 'video' | 'audio' | 'video-only',
+        container,
+        audioBitrateKbps: mediaType === 'audio' ? parsedBitrate.value : null,
+        rateLimitKbps: parsedLimit.value,
+        subtitles: parsedSubs.value,
+        thumbnailOption: parsedThumb.value,
+        audioTrim: null,
+        status: scheduledFor !== null ? 'scheduled' : 'queued',
+        scheduledFor,
+        pendingFormatId: null,
+        progress: 0,
+        speed: null,
+        speedBytesPerSec: null,
+        eta: null,
+        phaseText: scheduledFor !== null ? 'Scheduled for off-peak run' : 'Queued',
+        filePath: null,
+        fileName: null,
+        fileSize: null,
+        errorMessage: null,
+        errorCode: null,
+        createdAt,
+        updatedAt: createdAt,
+        jobDir,
+      };
+
+      jobs.set(jobId, job);
+      createdJobs.push(job);
+      if (scheduledFor !== null) {
+        scheduleJobExecution(job, scheduledFor);
+      } else {
+        enqueueSingleDownloadJob(job, null);
+      }
+    });
+
+    res.status(202).json({
+      jobs: createdJobs.map(serializeJob),
+      queuedCount: createdJobs.length,
+      invalidCount,
+      duplicateCount,
+      trimmedByCapacity: uniqueVideoIds.length - targetIds.length,
+    });
   });
 
   // 6. Create playlist ZIP batch job
@@ -2129,7 +2943,10 @@ async function startServer(): Promise<void> {
           ? 'mp3'
           : 'mp4';
     const parsedLimit = parseRateLimitKbps(req.body?.rateLimitKbps);
+    const parsedBitrate = parseAudioBitrateKbps(req.body?.audioBitrateKbps);
     const parsedSubs = parseSubtitleOptions(req.body?.subtitles, mediaType);
+    const parsedThumb = parseThumbnailOptions(req.body?.thumbnailOption);
+    const parsedSchedule = parseScheduledFor(req.body?.scheduledFor);
 
     if (rawItems.length === 0 || rawItems.length > MAX_ZIP_ITEMS) {
       res.status(400).json({ error: `Select between 1 and ${MAX_ZIP_ITEMS} videos for a ZIP bundle.` });
@@ -2147,8 +2964,35 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Speed limit must be between 64 KB/s and 200 MB/s (or unlimited).' });
       return;
     }
+    if (!parsedBitrate.valid) {
+      res.status(400).json({ error: 'Audio bitrate must be 64, 96, 128, 192, 256, or 320 kbps.' });
+      return;
+    }
     if (!parsedSubs.valid) {
       res.status(400).json({ error: parsedSubs.error });
+      return;
+    }
+    if (!parsedThumb.valid) {
+      res.status(400).json({ error: parsedThumb.error });
+      return;
+    }
+    if (!parsedSchedule.valid) {
+      res.status(400).json({ error: parsedSchedule.error });
+      return;
+    }
+
+    const queuedOrActiveCount = Array.from(jobs.values()).filter(
+      (j) =>
+        j.status === 'scheduled' ||
+        j.status === 'queued' ||
+        j.status === 'downloading' ||
+        j.status === 'merging' ||
+        j.status === 'packaging'
+    ).length;
+    if (queuedOrActiveCount >= MAX_QUEUED_JOBS) {
+      res.status(429).json({
+        error: `Up to ${MAX_QUEUED_JOBS} scheduled, queued, and active downloads are allowed at once. Wait for some to finish.`,
+      });
       return;
     }
 
@@ -2168,6 +3012,7 @@ async function startServer(): Promise<void> {
     const jobId = crypto.randomUUID();
     const jobDir = ensureContainedPath(path.join(JOBS_DIR, jobId), JOBS_DIR);
     const now = Date.now();
+    const scheduledFor = parsedSchedule.value;
 
     const job: JobRecord = {
       id: jobId,
@@ -2177,13 +3022,19 @@ async function startServer(): Promise<void> {
       resolution,
       mediaType,
       container,
+      audioBitrateKbps: mediaType === 'audio' ? parsedBitrate.value : null,
       rateLimitKbps: parsedLimit.value,
       subtitles: parsedSubs.value,
-      status: 'queued',
+      thumbnailOption: parsedThumb.value,
+      audioTrim: null,
+      status: scheduledFor !== null ? 'scheduled' : 'queued',
+      scheduledFor,
+      pendingZipItems: scheduledFor !== null ? items : undefined,
       progress: 0,
       speed: null,
+      speedBytesPerSec: null,
       eta: null,
-      phaseText: `Queued ${items.length} videos for ZIP`,
+      phaseText: scheduledFor !== null ? 'Scheduled for off-peak run' : `Queued ${items.length} videos for ZIP`,
       filePath: null,
       fileName: null,
       fileSize: null,
@@ -2198,7 +3049,11 @@ async function startServer(): Promise<void> {
     };
 
     jobs.set(jobId, job);
-    runPlaylistZipJob(job, items).catch(() => {});
+    if (scheduledFor !== null) {
+      scheduleJobExecution(job, scheduledFor);
+    } else {
+      runPlaylistZipJob(job, items).catch(() => {});
+    }
 
     res.status(202).json(serializeJob(job));
   });
@@ -2261,6 +3116,55 @@ async function startServer(): Promise<void> {
     res.sendFile(safePath);
   });
 
+  // 8b. Start a scheduled job immediately
+  app.post('/api/jobs/:jobId/run-now', (req: Request, res: Response) => {
+    const { jobId } = req.params;
+    if (!UUID_RE.test(jobId)) {
+      res.status(400).json({ error: 'Invalid job ID.' });
+      return;
+    }
+    const job = jobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    if (job.status !== 'scheduled') {
+      res.status(409).json({ error: 'Only scheduled jobs can be started early.' });
+      return;
+    }
+    triggerScheduledJob(job);
+    res.json(serializeJob(job));
+  });
+
+  // 8c. Reschedule a scheduled job (or pass scheduledFor: null to run now)
+  app.patch('/api/jobs/:jobId/schedule', (req: Request, res: Response) => {
+    const { jobId } = req.params;
+    if (!UUID_RE.test(jobId)) {
+      res.status(400).json({ error: 'Invalid job ID.' });
+      return;
+    }
+    const job = jobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    if (job.status !== 'scheduled') {
+      res.status(409).json({ error: 'Only scheduled jobs can be rescheduled.' });
+      return;
+    }
+    const parsedSchedule = parseScheduledFor(req.body?.scheduledFor);
+    if (!parsedSchedule.valid) {
+      res.status(400).json({ error: parsedSchedule.error });
+      return;
+    }
+    if (parsedSchedule.value === null) {
+      triggerScheduledJob(job);
+    } else {
+      scheduleJobExecution(job, parsedSchedule.value);
+    }
+    res.json(serializeJob(job));
+  });
+
   // 9. Cancel / delete job
   app.delete('/api/jobs/:jobId', async (req: Request, res: Response) => {
     const { jobId } = req.params;
@@ -2274,6 +3178,10 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    clearJobScheduleTimer(job);
+    job.scheduledFor = null;
+    job.pendingZipItems = undefined;
+    job.pendingFormatId = undefined;
     job.status = 'cancelled';
     job.phaseText = 'Cancelled';
     job.updatedAt = Date.now();
@@ -2281,6 +3189,12 @@ async function startServer(): Promise<void> {
       job.process.kill('SIGTERM');
     }
     jobs.delete(jobId);
+    for (let i = pendingSingleJobs.length - 1; i >= 0; i--) {
+      if (pendingSingleJobs[i].job.id === jobId) {
+        pendingSingleJobs.splice(i, 1);
+      }
+    }
+    drainSingleJobQueue();
 
     try {
       const safeDir = ensureContainedPath(job.jobDir, JOBS_DIR);

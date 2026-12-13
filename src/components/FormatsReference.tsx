@@ -35,7 +35,7 @@ const FORMAT_GUIDE = [
     dimensions: 'Up to 320 kbps',
     streams: 'MP3 / M4A / Opus',
     container: 'MP3 / M4A / OPUS',
-    notes: 'Direct audio extraction or FFmpeg transcoding at highest VBR/CBR.',
+    notes: 'Direct audio extraction or FFmpeg transcoding at highest bitrate, with optional start/end timestamp trimming.',
   },
   {
     resolution: 'Subtitle Tracks',
@@ -43,6 +43,13 @@ const FORMAT_GUIDE = [
     streams: 'Manual + Auto Captions',
     container: 'SRT / VTT',
     notes: 'Export sidecar tracks (.zip), embed directly into video, or download subtitles only.',
+  },
+  {
+    resolution: 'Thumbnail Images',
+    dimensions: 'Up to 1280 × 720',
+    streams: 'Original / FFmpeg',
+    container: 'JPG / WEBP',
+    notes: 'Download HD thumbnails directly, bundle as sidecar files (.zip), or embed as cover art.',
   },
 ];
 
@@ -89,7 +96,7 @@ export function FormatsReference() {
         </p>
       </div>
 
-      <div className="overflow-hidden rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950">
+      <div className="surface-3d overflow-hidden rounded-xl">
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-sm">
             <thead>
@@ -130,7 +137,7 @@ export function FormatsReference() {
         <h3 className="font-display text-lg font-bold text-neutral-900 dark:text-neutral-100">
           Local yt-dlp Command Reference
         </h3>
-        <div className="divide-y divide-neutral-200 dark:divide-neutral-800 overflow-hidden rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950">
+        <div className="surface-3d divide-y divide-neutral-200 dark:divide-neutral-800 overflow-hidden rounded-xl">
           {CLI_RECIPES.map((recipe, idx) => (
             <div key={recipe.title} className="p-4 space-y-2">
               <div className="flex items-center justify-between gap-3">
@@ -138,7 +145,7 @@ export function FormatsReference() {
                 <button
                   type="button"
                   onClick={() => copyText(recipe.command, idx)}
-                  className="inline-flex items-center gap-1 rounded-md border border-neutral-200 dark:border-neutral-700 px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800 transition-colors whitespace-nowrap shrink-0"
+                  className="btn-3d-neutral inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium text-neutral-700 dark:text-neutral-200 whitespace-nowrap shrink-0"
                 >
                   {copiedIdx === idx ? (
                     <Check className="h-3.5 w-3.5 text-emerald-600" />
@@ -148,7 +155,7 @@ export function FormatsReference() {
                   {copiedIdx === idx ? 'Copied' : 'Copy'}
                 </button>
               </div>
-              <pre className="overflow-x-auto rounded-lg bg-neutral-50 dark:bg-neutral-900 px-3 py-2 font-mono text-xs text-neutral-700 dark:text-neutral-300">
+              <pre className="input-3d-well overflow-x-auto rounded-lg px-3 py-2 font-mono text-xs text-neutral-700 dark:text-neutral-300">
                 <code>{recipe.command}</code>
               </pre>
             </div>
